@@ -21,9 +21,20 @@ DEFAULT_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_LOGS = 2000
 SESSION_TTL_SECONDS = 7 * 24 * 3600
-UPSTREAM_CACHE_TTL = 30
-HTTP_CHUNK_SIZE = 1024 * 1024  # 1 MB
-USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+UPSTREAM_CACHE_TTL = 300          # 5 分钟内视为新鲜命中
+UPSTREAM_STALE_TTL = 1800         # 5~30 分钟内 SWR 秒回并后台静默刷新
+HTTP_CHUNK_SIZE = 1024 * 1024     # 1 MB
+USER_AGENT = "CFNetwork/1492.0.1 Darwin/23.3.0"
+
+# 全能签 / 轻松签 / app.iosxin.top/appstore 分类映射
+TYPE_MAP = {
+    "0": "公告",
+    "1": "应用",
+    "2": "游戏",
+    "3": "影视",
+    "4": "工具",
+    "5": "插件",
+}
 
 DEFAULT_SOURCE_URL = "https://example.com/appstore"
 
@@ -48,8 +59,12 @@ KNOWN_INJECT_KEYWORDS = (
 DEFAULT_SETTINGS = {
     # 兼容旧版单一源字段（迁移时会导入 sources 表）
     "source_url": DEFAULT_SOURCE_URL,
-    "upstream_udid": "",
+    "upstream_udid": os.environ.get("DEFAULT_UPSTREAM_UDID", ""),
     "exclude_apps": "",
+    # 上游源（ESign / iosxin）过滤与脱敏设置（融合自 CF source-extract）
+    "skip_type_zero": "1",           # 自动过滤 type=0 公告/推广跳转项
+    "skip_locked": "1",              # 自动过滤 lock=1 或无有效 http 下载地址的条目
+    "strip_desc_keywords": "",       # 一行一个推广域名/联系方式，从简介中自动移除
     # 插件深度移除设置
     "default_process_mode": "deep",  # deep | passthrough
     "plugins": "libsubstrate.dylib\nxiaoxin.dylib",
@@ -79,6 +94,9 @@ DEFAULT_SETTINGS = {
     "openlist_verify_delay": "2",               # 重试间隔秒数
     "openlist_delete_old": "1",                 # 新版上传成功后自动删除网盘旧版本
     "openlist_as_task": "0",                    # OpenList As-Task 头
+    # 提取页与短链（融合自 CF source-extract）
+    "extract_public": "0",           # 0=仅登录后可访问 /extract；1=公开访问
+    "extract_notice": "破解软件在签名时移除以下插件，一定要移除：\nlibsubstrate.dylib\nxiaoxin.dylib",
     # 软件源发布与访问控制
     "public_base": "",
     "deploy_source_url": "",
@@ -274,3 +292,54 @@ def matches_plugin_rule(path_or_name, rules):
 def looks_suspicious_plugin(name):
     low = (name or "").lower()
     return any(kw in low for kw in KNOWN_INJECT_KEYWORDS)
+
+
+def short_code(url):
+    """与 CF Worker source-extract 完全一致的 12 位 SHA-256 短链码。"""
+    return hashlib.sha256((url or "").encode("utf-8")).hexdigest()[:12]
+
+
+def is_valid_download_url(url):
+    u = (url or "").strip()
+    return u.startswith(("http://", "https://"))
+
+
+def extract_bundle_id_from_url(url):
+    """从类似 心动直播_5.2.8_com.cx.7711.ipa 的 URL 文件名里尝试提取 Bundle ID。"""
+    raw = urllib.parse.unquote(url or "")
+    fname = os.path.basename(urllib.parse.urlparse(raw).path)
+    if not fname.lower().endswith(".ipa"):
+        return ""
+    stem = fname[:-4]
+    m = re.search(r"([A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+){2,})$", stem)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"_([A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+){1,})(?:_|$)", stem)
+    return m2.group(1) if m2 else ""
+
+
+def clean_description(desc, strip_keywords_raw):
+    text = "" if desc is None else str(desc)
+    if not text or not strip_keywords_raw:
+        return text
+    for line in strip_keywords_raw.splitlines():
+        kw = line.strip()
+        if kw:
+            text = text.replace(kw, "")
+    return text
+
+
+def matches_exclude(app, patterns):
+    """支持精确 Bundle ID、精确应用名以及关键词子串匹配（如 微信 / wechat）。"""
+    if not patterns:
+        return False
+    name_l = (app.get("name") or "").lower()
+    bid_l = (app.get("bundleIdentifier") or "").lower()
+    for p in patterns:
+        pl = p.strip().lower()
+        if not pl:
+            continue
+        if pl == bid_l or pl == name_l or pl in name_l:
+            return True
+    return False
+

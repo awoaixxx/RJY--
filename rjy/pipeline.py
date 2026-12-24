@@ -163,6 +163,17 @@ def process_task_row(task_row):
         db.log("下载 {} {} ({}) [模式={}]".format(name, ver, bid or "no-id", "深度去插件" if mode == "deep" else "原样搬运"))
         _download_ipa(app.get("downloadURL") or "", in_path)
 
+        # 上游（如 app.iosxin.top/appstore）通常缺少 bundleIdentifier，下载后自动从 Info.plist 补齐
+        if not bid:
+            plist_meta = ipa_cleaner.read_ipa_info_plist(in_path)
+            if plist_meta.get("bundle_id"):
+                bid = plist_meta["bundle_id"]
+                app["bundleIdentifier"] = bid
+                app_key = bid
+                fname = config.make_ascii_filename(app, ver)
+                _update_task(tid, bundle_id=bid)
+                db.log("从 Info.plist 提取到 Bundle ID：{}".format(bid))
+
         # 清理 / 原样搬运
         _update_task(tid, stage="cleaning", msg="正在深度清理插件…" if mode == "deep" else "正在原样打包…")
         rules = config.parse_plugin_rules(settings.get("plugins"), source.get("plugins_extra") if source else "")

@@ -17,6 +17,9 @@ CHECKBOX_KEYS = (
     "deep_remove_codesign",
     "deep_remove_rpath",
     "deep_strip_dangling",
+    "skip_type_zero",
+    "skip_locked",
+    "extract_public",
 )
 
 
@@ -49,12 +52,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
-    def send_json(self, obj, code=200, head_only=False):
+    def send_json(self, obj, code=200, head_only=False, cors=False, extra_headers=None, cache_control="no-store"):
         b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "X-Cache, X-Source-Age")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, str(v))
         self._sec_headers()
         self.end_headers()
         if not head_only:
@@ -113,20 +122,75 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(n).decode("utf-8", "ignore")
         return urllib.parse.parse_qs(raw, keep_blank_values=True)
 
-    def _serve_appstore(self, q, head_only=False):
+    def _serve_appstore(self, q, route_path="/appstore.json", head_only=False):
         base = source_sync.public_base(self)
         if not self._udid_allowed(q):
             locked = {
                 "name": db.get_setting("source_name"),
                 "message": "未解锁：请在软件源地址后加 ?udid=你的UDID",
                 "iconURL": db.get_setting("source_icon"),
+                "sourceicon": db.get_setting("source_icon"),
                 "identifier": db.get_setting("source_identifier") or "ipa-source-manager",
-                "sourceURL": base + "/appstore.json",
+                "sourceURL": base + route_path,
+                "payURL": "",
+                "unlockURL": "",
                 "apps": [],
             }
-            self.send_json(locked, head_only=head_only)
+            self.send_json(locked, head_only=head_only, cors=True)
             return
-        self.send_json(source_sync.generate_source_json(base), head_only=head_only)
+        self.send_json(
+            source_sync.generate_source_json(base, route_path=route_path),
+            head_only=head_only,
+            cors=True,
+            cache_control="no-store",
+        )
+
+    def _serve_short_link(self, code):
+        """兼容 CF source-extract 的 /s/<12位hex> 短链 302 跳转。"""
+        dest = source_sync.resolve_short_code(code)
+        if not dest:
+            # 未命中时尝试刷新一次上游源短链映射
+            for src in db.list_sources(enabled_only=True):
+                try:
+                    source_sync.fetch_raw_source(src["url"], src.get("udid", ""), cache_key=src.get("id"), use_cache=False)
+                except Exception:
+                    pass
+            dest = source_sync.resolve_short_code(code)
+        if dest:
+            self.redirect(dest, extra_headers=[("Cache-Control", "private, max-age=300")])
+            return
+        self.send_text("短链不存在或已失效", 404)
+
+    def _serve_extract(self, q):
+        """融合 CF source-extract 的提取页与 ?api=1 / ?format=json 接口。"""
+        is_authed = self.authed()
+        if db.get_setting("extract_public") != "1" and not is_authed:
+            if (q.get("api") or [""])[0] == "1" or (q.get("format") or [""])[0] == "json":
+                self.send_json({"code": 0, "msg": "提取页未公开，请先登录后台或在设置中开启", "data": None}, 401, cors=True)
+            else:
+                self.redirect("/login")
+            return
+
+        force_refresh = (q.get("refresh") or [""])[0] == "1"
+        source_id = (q.get("source_id") or [""])[0].strip() or None
+        is_api = (q.get("api") or [""])[0] == "1"
+        is_raw = (q.get("format") or [""])[0] == "json"
+
+        if is_api or is_raw:
+            try:
+                bundle, state, age = source_sync.build_extract_bundle(source_id=source_id, use_cache=not force_refresh)
+                cc = "no-store" if force_refresh else "public, max-age=120, stale-while-revalidate=600"
+                hdrs = {"X-Cache": state, "X-Source-Age": str(age)}
+                if is_raw:
+                    self.send_json({"message": bundle["data"]["message"], "apps": bundle["data"]["apps"]}, cors=True, extra_headers=hdrs, cache_control=cc)
+                else:
+                    self.send_json(bundle, cors=True, extra_headers=hdrs, cache_control=cc)
+            except Exception as e:
+                self.send_json({"code": 0, "msg": "请求失败：" + repr(e)[:180], "data": None}, 502, cors=True)
+            return
+
+        notice = db.get_setting("extract_notice") or ""
+        self.send_html(ui.render_extract_page(notice, authed=is_authed))
 
     def _serve_dl_proxy(self, token, q, head_only=False):
         """动态 302 代理：实时向 OpenList 获取最新 raw_url 或带签名的 /d/ 直链，零流量经本机。"""
@@ -219,32 +283,47 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.end_headers()
+
     def do_HEAD(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
-        if u.path == "/appstore.json":
-            self._serve_appstore(q, head_only=True)
+        path = u.path.rstrip("/") or "/"
+        if path in ("/appstore.json", "/appstore"):
+            self._serve_appstore(q, route_path=path, head_only=True)
             return
-        if u.path.startswith("/dl/"):
-            self._serve_dl_proxy(u.path[4:], q, head_only=True)
+        if path.startswith("/dl/"):
+            self._serve_dl_proxy(path[4:], q, head_only=True)
             return
-        if u.path.startswith("/files/"):
-            self._serve_file(u.path[7:], head_only=True)
+        if path.startswith("/files/"):
+            self._serve_file(path[7:], head_only=True)
             return
         self.send_response(404)
         self.end_headers()
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
-        path = u.path
+        path = u.path.rstrip("/") or "/"
         q = urllib.parse.parse_qs(u.query)
 
         if path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
             return
-        if path == "/appstore.json":
-            self._serve_appstore(q)
+        if path in ("/appstore.json", "/appstore"):
+            self._serve_appstore(q, route_path=path)
+            return
+        short_m = re.match(r"^/s/([0-9a-f]{12})$", path)
+        if short_m:
+            self._serve_short_link(short_m.group(1))
+            return
+        if path == "/extract":
+            self._serve_extract(q)
             return
         if path.startswith("/dl/"):
             self._serve_dl_proxy(path[4:], q)
@@ -346,6 +425,9 @@ class Handler(BaseHTTPRequestHandler):
 
         sources = db.list_sources(enabled_only=True)
         sel_id = (q.get("source_id") or ["0"])[0].strip()
+        sel_type = (q.get("type") or [""])[0].strip()
+        unlocked_only = (q.get("unlocked") or [""])[0] == "1"
+        sort_dir = (q.get("sort") or ["desc"])[0].strip()
         kw = (q.get("q") or [""])[0].strip()
         refresh = (q.get("refresh") or [""])[0] == "1"
 
@@ -360,25 +442,43 @@ class Handler(BaseHTTPRequestHandler):
         target_sources = [s for s in sources if str(s["id"]) == sel_id] if sel_id != "0" else sources
         all_apps = []
         errors = []
+        cache_note = ""
         for src in target_sources:
             try:
-                _, apps = source_sync.fetch_source_apps(src, use_cache=not refresh)
+                _, apps, st, age = source_sync.fetch_source_apps(src, use_cache=not refresh, include_meta=True)
                 all_apps.extend(apps)
+                if not cache_note:
+                    cache_note = "{} ({}s)".format(st, age)
             except Exception as e:
                 errors.append("[{}] {}".format(src["name"], repr(e)[:120]))
 
+        types_present = sorted({str(a.get("type") or "1") for a in all_apps})
+        filtered = all_apps
+        if sel_type:
+            filtered = [a for a in filtered if str(a.get("type") or "") == sel_type]
+        if unlocked_only:
+            filtered = [a for a in filtered if a.get("_unlocked")]
         if kw:
             kw_l = kw.lower()
-            show = [a for a in all_apps if kw_l in a["name"].lower() or kw_l in a["bundleIdentifier"].lower()][:80]
-            subtitle = "搜索 “{}” · 匹配 {} 个结果".format(kw, len(show))
-        else:
-            all_apps.sort(key=lambda a: (a.get("versionDate") or ""), reverse=True)
-            show = all_apps[:80]
-            subtitle = "已聚合 {} 个启用源共 {} 个应用（显示最新 {} 个）".format(len(target_sources), len(all_apps), len(show))
+            filtered = [
+                a for a in filtered
+                if kw_l in a["name"].lower()
+                or kw_l in a["bundleIdentifier"].lower()
+                or kw_l in (a.get("versionDescription") or "").lower()
+            ]
+        filtered.sort(key=lambda a: (a.get("versionDate") or ""), reverse=(sort_dir != "asc"))
+        show = filtered[:100]
+        subtitle = "共 {} 个（总 {} 个），显示 {} 个{}".format(
+            len(filtered), len(all_apps), len(show), (" · 缓存 " + cache_note) if cache_note else ""
+        )
 
         body = ui.page_apps_upstream({
             "sources": sources,
             "selected_source_id": sel_id,
+            "selected_type": sel_type,
+            "types_present": types_present,
+            "unlocked_only": unlocked_only,
+            "sort_dir": sort_dir,
             "kw": kw,
             "apps": show,
             "error": "；".join(errors),

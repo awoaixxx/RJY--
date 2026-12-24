@@ -696,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 payload = {k: (form.get(k) or [""])[0] for k in (
                     "name", "url", "udid", "enabled", "process_mode",
-                    "sync_scope", "sync_limit", "target_dir", "plugins_extra", "exclude_apps", "auto_sync",
+                    "sync_scope", "sync_limit", "sync_since", "target_dir", "plugins_extra", "exclude_apps", "auto_sync",
                 )}
                 saved_id = db.save_source(payload, source_id=sid)
                 saved_src = db.get_source(saved_id)

@@ -873,6 +873,52 @@ def test_openlist_local_manager():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_sync_since_and_dedup():
+    tmp = tempfile.mkdtemp(prefix="rjy_since_")
+    try:
+        config.DATA_DIR = tmp
+        config.DB_PATH = os.path.join(tmp, "app.db")
+        config.FILES_DIR = os.path.join(tmp, "files")
+        config.WORK_DIR = os.path.join(tmp, "work")
+        config.ensure_dirs()
+        db.init_db()
+
+        # Invalid date rejected
+        try:
+            db.save_source({"url": "https://example.com/appstore", "sync_since": "2026-13-45"})
+            raise AssertionError("should reject invalid date")
+        except ValueError:
+            pass
+
+        sid = db.save_source({"url": "https://example.com/appstore", "sync_since": "2026-12-20", "sync_scope": "new_versions"})
+        src = db.get_source(sid)
+        assert src["sync_since"] == "2026-12-20"
+
+        apps = [
+            {"name": "新应用", "version": "1.0", "bundleIdentifier": "com.a.new", "versionDate": "2026-12-24T01:00:00Z", "downloadURL": "https://cdn.example.com/a.ipa", "_unlocked": True},
+            {"name": "边界当天", "version": "1.0", "bundleIdentifier": "com.b.day", "versionDate": "2026-12-20", "downloadURL": "https://cdn.example.com/b.ipa", "_unlocked": True},
+            {"name": "历史老应用", "version": "1.0", "bundleIdentifier": "com.c.old", "versionDate": "2026-12-19", "downloadURL": "https://cdn.example.com/c.ipa", "_unlocked": True},
+            {"name": "无日期应用", "version": "1.0", "bundleIdentifier": "com.d.nodate", "versionDate": "", "downloadURL": "https://cdn.example.com/d.ipa", "_unlocked": True},
+        ]
+        _, cands, _ = source_sync.select_sync_candidates(src, apps)
+        assert [a["name"] for a in cands] == ["新应用", "边界当天"], cands
+
+        # UI includes date input, Set Today button, and table badge
+        from rjy import ui
+        html = ui.page_sources([src])
+        for needle in ("src-since", "sync_since", "设为今天", "自 2026-12-20 起", "setSinceToday"):
+            assert needle in html, needle
+
+        # Queue dedup skips identical (bundle_id, version) and (name, version)
+        t1, c1 = pipeline.enqueue(apps[0], source=src)
+        t2, c2 = pipeline.enqueue(apps[0], source=src)
+        assert c1 is True and c2 is False and t1 == t2
+
+        print("[PASS] sync_since validation, filtering, UI, and queue dedup")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_deep_cleaner_and_scanner()
     test_v1_migration()
@@ -880,4 +926,5 @@ if __name__ == "__main__":
     test_cf_source_extract_fusion()
     test_turnkey_optimizations()
     test_openlist_local_manager()
+    test_sync_since_and_dedup()
     print("ALL V2 TESTS PASSED")

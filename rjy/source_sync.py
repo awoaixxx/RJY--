@@ -439,6 +439,9 @@ def select_sync_candidates(source, apps):
 
     dates = [(a.get("versionDate") or "")[:10] for a in apps if (a.get("versionDate") or "").strip()]
     latest_date = max(dates) if dates else ""
+    sync_since = (source.get("sync_since") or "").strip()[:10]
+    if sync_since and not (len(sync_since) == 10 and sync_since[4] == "-" and sync_since[7] == "-"):
+        sync_since = ""
 
     filtered = []
     skipped_existing = 0
@@ -449,8 +452,11 @@ def select_sync_candidates(source, apps):
             continue
         if not config.is_valid_download_url(a.get("downloadURL") or ""):
             continue
+        app_date = (a.get("versionDate") or "")[:10]
+        if sync_since and (not app_date or app_date < sync_since):
+            continue
         if scope == "latest_day":
-            if not latest_date or (a.get("versionDate") or "")[:10] != latest_date:
+            if not latest_date or app_date != latest_date:
                 continue
         if (config.app_key_of(a), str(a.get("version") or "")) in synced_keys:
             skipped_existing += 1

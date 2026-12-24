@@ -622,12 +622,13 @@ def page_sources(sources):
         if src["last_sync_at"]:
             last_line = '<span class="num" style="color:var(--text-3)">{}</span> · {}'.format(esc(src["last_sync_at"]), last_line)
         src_json = esc(json.dumps(src, ensure_ascii=False))
+        since_note = (" · 自 {} 起".format(esc(src["sync_since"])) if src.get("sync_since") else "")
         rows += (
             '<tr>'
             '<td><b>{}</b><div class="app-meta">{}</div></td>'
             '<td>{}</td>'
             '<td>{}</td>'
-            '<td>{}<div class="hint">上限 {} · {}</div></td>'
+            '<td>{}<div class="hint">上限 {} · {}{}</div></td>'
             '<td style="max-width:240px;font-size:12.5px">{}</td>'
             '<td style="text-align:right"><div class="btn-group">'
             '<form method="post" action="/sources/sync" data-loading="同步中…" style="margin:0"><input type="hidden" name="id" value="{}"><button class="btn btn-primary btn-sm" type="submit">同步</button></form>'
@@ -637,7 +638,7 @@ def page_sources(sources):
         ).format(
             esc(src["name"]), esc(src["url"]), st_badge, mode_badge(src["process_mode"]),
             esc(scope_map.get(src["sync_scope"], src["sync_scope"])), src["sync_limit"],
-            "自动" if src["auto_sync"] else "手动", last_line,
+            "自动" if src["auto_sync"] else "手动", since_note, last_line,
             src["id"], src_json, src["id"],
         )
 
@@ -680,6 +681,15 @@ def page_sources(sources):
             <div class="field"><label for="src-scope">同步范围</label><select id="src-scope" name="sync_scope"><option value="new_versions">增量同步所有未收录新版本</option><option value="latest_day">仅同步最新一天</option><option value="manual">仅手动触发</option></select></div>
             <div class="field"><label for="src-limit">单次同步上限</label><input id="src-limit" name="sync_limit" type="number" min="1" max="500" value="20"></div>
             <div class="field"><label for="src-auto">参与定时自动同步</label><select id="src-auto" name="auto_sync"><option value="1">是</option><option value="0">否</option></select></div>
+            <div class="field full">
+              <label for="src-since">仅同步指定日期之后更新的应用（可选，留空不限制）</label>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <input id="src-since" name="sync_since" type="date" style="max-width:220px">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="setSinceToday()">设为今天</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('src-since').value=''">清空（不限制）</button>
+              </div>
+              <span class="hint">按上游 <code>versionDate</code> 筛选，跳过该日期之前更新的历史应用（无日期的也会跳过）。</span>
+            </div>
             <div class="field full"><label for="src-plugins">该源额外插件移除规则（可选，一行一个）</label><textarea id="src-plugins" name="plugins_extra" rows="3" placeholder="会与全局插件名单合并"></textarea></div>
             <div class="field full"><label for="src-excl">该源排除应用（可选，一行一个名称或 Bundle ID）</label><textarea id="src-excl" name="exclude_apps" rows="2"></textarea></div>
           </div>
@@ -695,6 +705,11 @@ def page_sources(sources):
     </div>
 
     <script>
+    function setSinceToday(){
+      const d = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      document.getElementById('src-since').value = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    }
     function newSource(){
       document.getElementById('source-modal-title').textContent = '新增上游软件源';
       document.getElementById('src-id').value = '';
@@ -705,6 +720,7 @@ def page_sources(sources):
       document.getElementById('src-dir').value = '';
       document.getElementById('src-scope').value = 'new_versions';
       document.getElementById('src-limit').value = '20';
+      document.getElementById('src-since').value = '';
       document.getElementById('src-auto').value = '1';
       document.getElementById('src-plugins').value = '';
       document.getElementById('src-excl').value = '';
@@ -724,6 +740,7 @@ def page_sources(sources):
       document.getElementById('src-dir').value = s.target_dir || '';
       document.getElementById('src-scope').value = s.sync_scope || 'new_versions';
       document.getElementById('src-limit').value = s.sync_limit || 20;
+      document.getElementById('src-since').value = (s.sync_since || '').slice(0, 10);
       document.getElementById('src-auto').value = String(s.auto_sync ? 1 : 0);
       document.getElementById('src-plugins').value = s.plugins_extra || '';
       document.getElementById('src-excl').value = s.exclude_apps || '';

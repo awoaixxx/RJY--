@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import time
 from contextlib import contextmanager
+from datetime import datetime
 
 from . import config
 
@@ -119,6 +120,7 @@ def init_db():
             process_mode TEXT DEFAULT 'deep',
             sync_scope TEXT DEFAULT 'new_versions',
             sync_limit INTEGER DEFAULT 20,
+            sync_since TEXT DEFAULT '',
             target_dir TEXT DEFAULT '',
             plugins_extra TEXT DEFAULT '',
             exclude_apps TEXT DEFAULT '',
@@ -212,6 +214,7 @@ def init_db():
             ("started", "TEXT DEFAULT ''"),
         ):
             _ensure_column(c, "tasks", col, cdef)
+        _ensure_column(c, "sources", "sync_since", "TEXT DEFAULT ''")
         _ensure_column(c, "logs", "level", "TEXT DEFAULT 'info'")
 
         for k, v in config.DEFAULT_SETTINGS.items():
@@ -336,6 +339,12 @@ def save_source(data, source_id=None):
     if scope not in ("new_versions", "latest_day", "manual"):
         scope = "new_versions"
     limit = config.parse_int(data.get("sync_limit"), 20, 1, 500)
+    sync_since = (data.get("sync_since") or "").strip()[:10]
+    if sync_since:
+        try:
+            sync_since = datetime.strptime(sync_since, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            raise ValueError("起始日期格式不正确，请使用 YYYY-MM-DD")
     target_dir = config.normalize_openlist_path(data.get("target_dir") or "")
     plugins_extra = (data.get("plugins_extra") or "").strip()
     exclude_apps = (data.get("exclude_apps") or "").strip()
@@ -345,16 +354,16 @@ def save_source(data, source_id=None):
         if source_id:
             c.execute(
                 """UPDATE sources SET name=?, url=?, udid=?, enabled=?, process_mode=?,
-                   sync_scope=?, sync_limit=?, target_dir=?, plugins_extra=?, exclude_apps=?, auto_sync=?
+                   sync_scope=?, sync_limit=?, sync_since=?, target_dir=?, plugins_extra=?, exclude_apps=?, auto_sync=?
                    WHERE id=?""",
-                (name, url, udid, enabled, mode, scope, limit, target_dir, plugins_extra, exclude_apps, auto_sync, int(source_id)),
+                (name, url, udid, enabled, mode, scope, limit, sync_since, target_dir, plugins_extra, exclude_apps, auto_sync, int(source_id)),
             )
             return int(source_id)
         cur = c.execute(
-            """INSERT INTO sources(name, url, udid, enabled, process_mode, sync_scope, sync_limit,
+            """INSERT INTO sources(name, url, udid, enabled, process_mode, sync_scope, sync_limit, sync_since,
                target_dir, plugins_extra, exclude_apps, auto_sync, created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (name, url, udid, enabled, mode, scope, limit, target_dir, plugins_extra, exclude_apps, auto_sync, config.now_ts()),
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (name, url, udid, enabled, mode, scope, limit, sync_since, target_dir, plugins_extra, exclude_apps, auto_sync, config.now_ts()),
         )
         return cur.lastrowid
 

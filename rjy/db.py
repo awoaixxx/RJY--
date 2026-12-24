@@ -315,10 +315,9 @@ def get_source(source_id):
 
 
 def save_source(data, source_id=None):
-    name = (data.get("name") or "").strip() or "未命名上游源"
-    url = config.validate_http_url(data.get("url") or "")
-    if not url:
-        raise ValueError("上游软件源地址不能为空")
+    raw_url = (data.get("url") or "").strip()
+    raw_name = (data.get("name") or "").strip()
+    name, url = config.parse_source_input(raw_url, fallback_name=raw_name)
     udid = (data.get("udid") or "").strip()
     enabled = 1 if str(data.get("enabled", "1")) == "1" else 0
     mode = data.get("process_mode") or "deep"

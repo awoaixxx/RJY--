@@ -446,6 +446,15 @@ def test_cf_source_extract_fusion():
         assert meta["bundle_id"] == "com.real.fromplist" and meta["version"] == "3.4.5", meta
 
         # 2. Test iosxin URL bundleId extraction, strip_desc, exclude substring, short_code
+        assert config.parse_source_input("https://app.iosxin.top/appstore") == ("app.iosxin.top", "https://app.iosxin.top/appstore")
+        assert config.parse_source_input("app.iosxin.top/appstore") == ("app.iosxin.top", "https://app.iosxin.top/appstore")
+        assert config.parse_source_input("主站 | https://example.com/appstore.json") == ("主站", "https://example.com/appstore.json")
+        assert config.parse_source_input("备用｜example.com/appstore") == ("备用", "https://example.com/appstore")
+        try:
+            config.parse_source_input("file:///etc/passwd")
+            raise AssertionError("should reject file://")
+        except ValueError:
+            pass
         assert config.extract_bundle_id_from_url("https://bq.iosxin.top/d/dir/%E5%BF%83%E5%8A%A8_5.2.8_com.cx.7711.ipa") == "com.cx.7711"
         assert config.clean_description("看广告 promo.example.com 联系123456", "promo.example.com\n123456") == "看广告  联系"
         assert config.matches_exclude({"name": "微信多开Pro"}, ["微信"]) is True

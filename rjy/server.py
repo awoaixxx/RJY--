@@ -527,13 +527,16 @@ class Handler(BaseHTTPRequestHandler):
 
         # --- JSON API ---
         if path == "/api/test-source":
-            url = (form.get("url") or [""])[0].strip()
+            raw_input = (form.get("url") or [""])[0].strip()
             udid = (form.get("udid") or [""])[0].strip()
             try:
+                _, url = config.parse_source_input(raw_input)
                 raw = source_sync.fetch_raw_source(url, udid, use_cache=False)
                 n = len(raw.get("apps") or [])
+                src_title = (raw.get("name") or "").strip()
                 if n > 0:
-                    self.send_json({"ok": True, "msg": "成功：返回 {} 个应用".format(n)})
+                    suffix = "（{}）".format(src_title) if src_title else ""
+                    self.send_json({"ok": True, "msg": "成功：返回 {} 个应用{}".format(n, suffix)})
                 else:
                     self.send_json({"ok": False, "msg": "未解锁或无应用：message={}".format(raw.get("message", ""))})
             except Exception as e:

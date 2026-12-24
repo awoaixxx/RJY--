@@ -142,6 +142,30 @@ def validate_http_url(url):
     return raw
 
 
+def parse_source_input(raw_text, fallback_name=""):
+    """解析合并后的单个软件源输入框：支持 URL、无协议域名，或 '名称 | URL'。"""
+    text = (raw_text or "").strip()
+    name = (fallback_name or "").strip()
+    if not text:
+        raise ValueError("请填写软件源地址")
+    for sep in ("|", "｜"):
+        if sep in text:
+            left, right = text.split(sep, 1)
+            if right.strip():
+                name = left.strip() or name
+                text = right.strip()
+                break
+    if "://" not in text:
+        if re.match(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(:\d+)?(/.*)?$", text):
+            text = "https://" + text
+    url = validate_http_url(text)
+    if not url:
+        raise ValueError("请填写软件源地址")
+    if not name:
+        name = urllib.parse.urlparse(url).netloc or "未命名上游源"
+    return name, url
+
+
 def normalize_openlist_path(path):
     raw = (path or "").strip().replace("\\", "/")
     if not raw or raw == "/":

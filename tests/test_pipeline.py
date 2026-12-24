@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import struct
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -21,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from rjy import config, db, ipa_cleaner, openlist, pipeline, security, source_sync
+from rjy import config, db, ipa_cleaner, openlist, openlist_local, pipeline, security, source_sync
 from rjy.server import Handler
 
 
@@ -715,10 +716,168 @@ def test_turnkey_optimizations():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_openlist_local_manager():
+    tmp = tempfile.mkdtemp(prefix="rjy_oll_")
+    try:
+        config.DATA_DIR = tmp
+        config.DB_PATH = os.path.join(tmp, "app.db")
+        config.FILES_DIR = os.path.join(tmp, "files")
+        config.WORK_DIR = os.path.join(tmp, "work")
+        config.ensure_dirs()
+        db.init_db()
+
+        # 1. Safe tar extraction (ignores traversal file, extracts openlist binary with +x)
+        tar_path = os.path.join(tmp, "ol.tar.gz")
+        with tarfile.open(tar_path, "w:gz") as tf:
+            bad = b"evil"
+            ti_bad = tarfile.TarInfo("../../evil")
+            ti_bad.size = len(bad)
+            tf.addfile(ti_bad, io.BytesIO(bad))
+            good = b"#!/bin/sh\necho ok\n"
+            ti_good = tarfile.TarInfo("openlist")
+            ti_good.size = len(good)
+            tf.addfile(ti_good, io.BytesIO(good))
+        dest_bin = os.path.join(tmp, "openlist", "openlist")
+        os.makedirs(os.path.dirname(dest_bin), exist_ok=True)
+        openlist_local._extract_openlist_binary(tar_path, dest_bin)
+        assert os.path.isfile(dest_bin) and os.access(dest_bin, os.X_OK)
+        assert not os.path.exists(os.path.join(tmp, "evil"))
+
+        # 2. Token parsing & port rewrite & recommended settings
+        assert openlist_local._parse_admin_token("INFO\nAdmin token: openlist-abc123DEF456\n") == "openlist-abc123DEF456"
+        cfg_file = os.path.join(tmp, "config.json")
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({"scheme": {"http_port": 5244}}, f)
+        assert openlist_local._update_config_port(cfg_file, 5344) is True
+        assert json.load(open(cfg_file))["scheme"]["http_port"] == 5344
+
+        openlist_local.apply_recommended_rjy_settings("http://127.0.0.1:5244", "tok-xyz")
+        assert db.get_setting("storage") == "openlist"
+        assert db.get_setting("openlist_link_mode") == "proxy_302"
+        assert db.get_setting("openlist_delete_old") == "1"
+        assert db.get_setting("openlist_as_task") == "0"
+        assert db.get_setting("openlist_token") == "tok-xyz"
+        db.set_setting("openlist_local_password", "SecretPass123")
+
+        # 3. Mock OpenList admin API for status, scan, auto-apply path, and optimize-302
+        state = {
+            "storages": [
+                {"id": 7, "mount_path": "/189", "driver": "189CloudPC", "status": "work",
+                 "disabled": False, "web_proxy": True, "webdav_policy": "native_proxy"}
+            ],
+            "admin_ok": True,
+        }
+
+        class MockOpenList(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                if self.path == "/api/public/settings":
+                    b = json.dumps({"code": 200, "data": {"version": "v4.2.10"}}).encode("utf-8")
+                elif self.path == "/api/admin/storage/list":
+                    if not state["admin_ok"]:
+                        b = json.dumps({"code": 403, "message": "forbidden"}).encode("utf-8")
+                    else:
+                        b = json.dumps({"code": 200, "data": {"content": state["storages"]}}).encode("utf-8")
+                elif self.path.startswith("/api/admin/storage/get?id="):
+                    b = json.dumps({"code": 200, "data": state["storages"][0]}).encode("utf-8")
+                else:
+                    self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(ln).decode("utf-8") if ln else "{}"
+                if self.path == "/api/admin/storage/update":
+                    obj = json.loads(raw)
+                    state["storages"][0] = obj
+                    b = json.dumps({"code": 200, "message": "success"}).encode("utf-8")
+                elif self.path == "/api/fs/list":
+                    b = json.dumps({"code": 200, "data": {"content": [{"name": "quark", "is_dir": True}]}}).encode("utf-8")
+                else:
+                    self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        ms = ThreadingHTTPServer(("127.0.0.1", 0), MockOpenList)
+        mp = ms.server_address[1]
+        threading.Thread(target=ms.serve_forever, daemon=True).start()
+        ol_url = f"http://127.0.0.1:{mp}"
+        db.set_setting("openlist_url", ol_url)
+        db.set_setting("openlist_path", "/ipa-pipeline")
+
+        rs = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        rp = rs.server_address[1]
+        threading.Thread(target=rs.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{rp}"
+
+        class NoRedir(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl): return None
+        op = urllib.request.build_opener(NoRedir)
+
+        def get(path, headers=None):
+            try:
+                r = op.open(urllib.request.Request(base + path, headers=headers or {}))
+                return r.status, r.headers, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers, e.read()
+
+        def post(path, data, headers=None):
+            req = urllib.request.Request(base + path, data=urllib.parse.urlencode(data).encode("utf-8"), method="POST", headers=headers or {})
+            try:
+                r = op.open(req)
+                return r.status, r.headers, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers, e.read()
+
+        # Unauthenticated status rejected
+        assert get("/api/openlist-local/status")[0] == 401
+
+        st, hdr, _ = post("/login", {"password": "admin123"}, headers={"X-Forwarded-For": "198.51.100.99"})
+        assert st == 302
+        cookie = hdr.get("Set-Cookie", "").split(";", 1)[0]
+
+        # Status hides password unless include_secrets=1
+        st, _, sb = get("/api/openlist-local/status", headers={"Cookie": cookie})
+        sd = json.loads(sb.decode("utf-8"))
+        assert st == 200 and sd["reachable"] is True and sd["version"] == "v4.2.10"
+        assert "admin_password" not in sd
+        st, _, sb2 = get("/api/openlist-local/status?include_secrets=1", headers={"Cookie": cookie})
+        sd2 = json.loads(sb2.decode("utf-8"))
+        assert sd2["admin_password"] == "SecretPass123" and sd2["saved_openlist_token"] == "tok-xyz"
+
+        # Scan detects non-optimal 302 storage and auto-applies /189/ipa-pipeline
+        st, _, scb = post("/api/openlist-local/scan", {"openlist_url": ol_url, "openlist_token": "tok-xyz"}, headers={"Cookie": cookie})
+        scd = json.loads(scb.decode("utf-8"))
+        assert st == 200 and scd["ok"] is True and scd["applied_path"] == "/189/ipa-pipeline"
+        assert scd["storages"][0]["optimal"] is False and scd["storages"][0]["can_optimize"] is True
+
+        # Optimize 302 updates storage and re-scan shows optimal
+        st, _, ob = post("/api/openlist-local/optimize", {"storage_id": "7", "openlist_url": ol_url, "openlist_token": "tok-xyz"}, headers={"Cookie": cookie})
+        assert st == 200 and json.loads(ob.decode("utf-8"))["ok"] is True
+        st, _, scb2 = post("/api/openlist-local/scan", {"openlist_url": ol_url, "openlist_token": "tok-xyz"}, headers={"Cookie": cookie})
+        assert json.loads(scb2.decode("utf-8"))["storages"][0]["optimal"] is True
+
+        # Fallback to /api/fs/list when admin API returns 403
+        state["admin_ok"] = False
+        st, _, scb3 = post("/api/openlist-local/scan", {"openlist_url": ol_url, "openlist_token": "tok-xyz", "auto_apply": "0"}, headers={"Cookie": cookie})
+        scd3 = json.loads(scb3.decode("utf-8"))
+        assert scd3["ok"] is True and scd3["source"] == "fs" and scd3["storages"][0]["mount_path"] == "/quark"
+
+        # /settings HTML includes new panel
+        html = get("/settings", headers={"Cookie": cookie})[2].decode("utf-8")
+        for needle in ("ol-local-box", "一键安装并启动 OpenList", "扫描已挂载存储", "toggleOlAutoScan", "optimizeOlStorage"):
+            assert needle in html, needle
+
+        ms.shutdown()
+        rs.shutdown()
+        print("[PASS] Local OpenList installer helpers, status auth, storage scan, auto-apply path, and 302 optimizer")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_deep_cleaner_and_scanner()
     test_v1_migration()
     test_e2e_openlist_302_and_ui()
     test_cf_source_extract_fusion()
     test_turnkey_optimizations()
+    test_openlist_local_manager()
     print("ALL V2 TESTS PASSED")

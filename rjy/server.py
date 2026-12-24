@@ -7,7 +7,7 @@ import re
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import config, db, openlist, pipeline, security, source_sync, ui
+from . import config, db, openlist, openlist_local, pipeline, security, source_sync, ui
 
 CHECKBOX_KEYS = (
     "openlist_delete_old",
@@ -336,6 +336,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(ui.render_login_page(err))
             return
         if not self.authed():
+            if path.startswith("/api/"):
+                self.send_json({"ok": False, "msg": "未登录"}, 401)
+                return
             self.redirect("/login")
             return
         if path == "/logout":
@@ -369,6 +372,18 @@ class Handler(BaseHTTPRequestHandler):
                 "failed": counts.get("failed", 0),
                 "tasks": tasks,
             })
+            return
+
+        if path == "/api/openlist-local/status":
+            st = openlist_local.get_status()
+            st["saved_openlist_url"] = db.get_setting("openlist_url") or ""
+            st["saved_openlist_path"] = db.get_setting("openlist_path") or ""
+            st["has_saved_token"] = bool((db.get_setting("openlist_token") or "").strip())
+            if (q.get("include_secrets") or [""])[0] == "1":
+                st["saved_openlist_token"] = db.get_setting("openlist_token") or ""
+            else:
+                st.pop("admin_password", None)
+            self.send_json(st)
             return
 
         flash = _read_flash(q)
@@ -599,6 +614,55 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "path": norm, "dirs": sorted(dirs)})
             except Exception as e:
                 self.send_json({"ok": False, "msg": "读取目录失败：{}".format(repr(e)[:160])})
+            return
+
+        if path == "/api/openlist-local/install":
+            port = config.parse_int((form.get("port") or ["5244"])[0], 5244, 1024, 65535)
+            mirror = (form.get("mirror_prefix") or [""])[0].strip()
+            admin_pw = (form.get("admin_password") or [""])[0].strip()
+            if mirror:
+                try:
+                    config.validate_http_url(mirror)
+                except ValueError as e:
+                    self.send_json({"ok": False, "msg": str(e)})
+                    return
+            if admin_pw and len(admin_pw) < 6:
+                self.send_json({"ok": False, "msg": "OpenList 管理员密码至少需要 6 位"})
+                return
+            ok, msg = openlist_local.start_install_async(port=port, mirror_prefix=mirror, admin_password=admin_pw)
+            self.send_json({"ok": ok, "msg": msg, "state": openlist_local.get_install_state()})
+            return
+
+        if path == "/api/openlist-local/control":
+            action = (form.get("action") or [""])[0].strip()
+            if action == "start":
+                ok, msg = openlist_local.start_managed()
+            elif action == "stop":
+                ok, msg = openlist_local.stop_managed()
+            elif action == "restart":
+                ok, msg = openlist_local.restart_managed()
+            else:
+                self.send_json({"ok": False, "msg": "不支持的操作"})
+                return
+            self.send_json({"ok": ok, "msg": msg})
+            return
+
+        if path == "/api/openlist-local/scan":
+            ol_url = (form.get("openlist_url") or [db.get_setting("openlist_url")])[0].strip()
+            token = (form.get("openlist_token") or [db.get_setting("openlist_token")])[0].strip()
+            auto_apply = (form.get("auto_apply") or ["1"])[0] != "0"
+            self.send_json(openlist_local.scan_storages(ol_url=ol_url, token=token, auto_apply=auto_apply))
+            return
+
+        if path == "/api/openlist-local/optimize":
+            ol_url = (form.get("openlist_url") or [db.get_setting("openlist_url")])[0].strip()
+            token = (form.get("openlist_token") or [db.get_setting("openlist_token")])[0].strip()
+            storage_id = (form.get("storage_id") or [""])[0].strip()
+            if not storage_id:
+                self.send_json({"ok": False, "msg": "缺少存储 ID"})
+                return
+            ok, msg = openlist_local.optimize_storage_302(storage_id, ol_url=ol_url, token=token)
+            self.send_json({"ok": ok, "msg": msg})
             return
 
         if path == "/api/scan-plugin":

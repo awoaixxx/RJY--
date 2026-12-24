@@ -1248,6 +1248,47 @@ def page_settings(s, resolved_base):
           </div>
         </div>
         <div id="ol-fields" class="form-grid {ol_cls}" style="margin-top:14px">
+          <div class="field full">
+            <div id="ol-local-box" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:12px 14px">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <b style="font-size:13.5px;color:var(--text-1)">本机 OpenList 托管与自动扫描</b>
+                  <span id="ol-local-badge" class="badge badge-neutral">检测中…</span>
+                </div>
+                <div class="btn-group" id="ol-local-actions"></div>
+              </div>
+              <div id="ol-install-opts" class="hidden" style="margin-top:10px">
+                <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
+                  <div class="field"><label for="ol-inst-port">监听端口</label><input id="ol-inst-port" type="number" min="1024" max="65535" value="5244"></div>
+                  <div class="field"><label for="ol-inst-pw">管理员初始密码（留空随机生成）</label><input id="ol-inst-pw" type="password" autocomplete="new-password" placeholder="至少 6 位或留空自动生成"></div>
+                  <div class="field"><label for="ol-inst-mirror">GitHub 加速前缀（可选）</label><input id="ol-inst-mirror" type="url" placeholder="例如 https://ghproxy.net/"></div>
+                </div>
+                <div class="test-row" style="margin-top:10px">
+                  <button type="button" class="btn btn-primary btn-sm" id="ol-inst-btn" onclick="installLocalOl()">一键安装并启动 OpenList（自动开启 302 配置）</button>
+                  <span class="hint">将下载官方二进制至 <code>data/openlist/</code>（支持 amd64 / arm64），无需 sudo，重启后自动拉起。</span>
+                </div>
+              </div>
+              <div id="ol-install-prog" class="hidden" style="margin-top:10px">
+                <div style="background:#e2e8f0;border-radius:999px;height:8px;overflow:hidden">
+                  <div id="ol-prog-bar" style="background:var(--primary,#2563eb);height:100%;width:0%;transition:width .3s"></div>
+                </div>
+                <div id="ol-prog-msg" class="hint" style="margin-top:6px">准备安装…</div>
+              </div>
+              <div id="ol-local-info" class="hidden" style="margin-top:10px;font-size:12.5px;color:var(--text-2);line-height:1.7"></div>
+              <div id="ol-scan-box" style="margin-top:10px;border-top:1px dashed #cbd5e1;padding-top:10px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                  <div class="test-row" style="margin:0">
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="scanOlStorages(false)">扫描已挂载存储</button>
+                    <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:500;cursor:pointer">
+                      <input type="checkbox" id="ol-auto-scan" style="width:auto" onchange="toggleOlAutoScan()">自动轮询检测（每 5 秒）
+                    </label>
+                  </div>
+                  <span id="ol-scan-msg" class="hint"></span>
+                </div>
+                <div id="ol-scan-list" style="margin-top:8px"></div>
+              </div>
+            </div>
+          </div>
           <div class="field"><label for="openlist_url">OpenList 内网/API 地址</label><input id="openlist_url" name="openlist_url" type="url" value="{openlist_url}" placeholder="http://127.0.0.1:5244"></div>
           <div class="field"><label for="openlist_public_url">OpenList 对外下载域名（可选）</label><input id="openlist_public_url" name="openlist_public_url" type="url" value="{openlist_public_url}" placeholder="留空则同 API 地址"></div>
           <div class="field full">
@@ -1471,10 +1512,254 @@ def page_settings(s, resolved_base):
         el.textContent = d.msg; el.className = 'test-result ' + (d.ok ? 'ok' : 'err');
       }} catch(e) {{ el.textContent = '请求失败：' + e; el.className = 'test-result err'; }}
     }}
+    let __olInstTimer = null;
+    let __olScanTimer = null;
+    let __olPwCache = '';
+    function _olWebUrl(st){{
+      const pub = (document.getElementById('openlist_public_url').value || '').trim();
+      if (pub) return pub.replace(/\\/$/, '');
+      const port = st.port || 5244;
+      const proto = location.protocol === 'https:' ? 'http:' : location.protocol;
+      return proto + '//' + location.hostname + ':' + port;
+    }}
+    function _showOlPw(){{
+      const sp = document.getElementById('ol-pw-val');
+      if (!sp) return;
+      if (sp.dataset.shown === '1') {{
+        sp.textContent = '••••••••';
+        sp.dataset.shown = '0';
+      }} else {{
+        sp.textContent = __olPwCache || '(无记录)';
+        sp.dataset.shown = '1';
+      }}
+    }}
+    function renderLocalOlStatus(st){{
+      const badge = document.getElementById('ol-local-badge');
+      const acts = document.getElementById('ol-local-actions');
+      const opts = document.getElementById('ol-install-opts');
+      const prog = document.getElementById('ol-install-prog');
+      const info = document.getElementById('ol-local-info');
+      const bar = document.getElementById('ol-prog-bar');
+      const pmsg = document.getElementById('ol-prog-msg');
+      if (!badge || !acts) return;
+
+      const inst = st.install || {{}};
+      if (inst.installing) {{
+        badge.className = 'badge badge-run';
+        badge.textContent = '正在安装 ' + (inst.progress_pct || 0) + '%';
+        opts.classList.add('hidden');
+        prog.classList.remove('hidden');
+        bar.style.width = (inst.progress_pct || 5) + '%';
+        pmsg.textContent = inst.msg || '正在安装…';
+        acts.innerHTML = '';
+        if (!__olInstTimer) __olInstTimer = setInterval(() => loadLocalOlStatus(false), 1500);
+        return;
+      }}
+      if (__olInstTimer) {{
+        clearInterval(__olInstTimer);
+        __olInstTimer = null;
+      }}
+
+      if (inst.stage === 'error' && inst.error) {{
+        prog.classList.remove('hidden');
+        bar.style.width = '100%';
+        bar.style.background = 'var(--fail,#dc2626)';
+        pmsg.textContent = inst.msg || ('安装失败：' + inst.error);
+      }} else if (inst.stage === 'done' && inst.msg) {{
+        prog.classList.remove('hidden');
+        bar.style.width = '100%';
+        bar.style.background = 'var(--ok,#16a34a)';
+        pmsg.textContent = inst.msg;
+      }} else {{
+        prog.classList.add('hidden');
+      }}
+
+      if (st.admin_password) __olPwCache = st.admin_password;
+
+      if (st.reachable) {{
+        badge.className = 'badge badge-ok';
+        badge.textContent = (st.managed ? '本机托管运行中' : '外部 OpenList 在线') + (st.version ? (' · ' + st.version) : '');
+        opts.classList.add('hidden');
+        const webUrl = _olWebUrl(st);
+        let infoHtml = 'OpenList 管理页：<a href="' + escHtml(webUrl) + '" target="_blank" rel="noopener"><code>' + escHtml(webUrl) + '</code></a>（若走了反代域名请在下方填对外下载域名）';
+        if (st.managed) {{
+          infoHtml += '<br>默认管理员：<code>admin</code> · 密码：<code id="ol-pw-val" data-shown="0">••••••••</code> '
+            + '<button type="button" class="btn btn-secondary btn-sm" style="padding:1px 7px;font-size:11px" onclick="_showOlPw()">显示/隐藏</button> '
+            + '<button type="button" class="btn btn-secondary btn-sm" style="padding:1px 7px;font-size:11px" onclick="copyText(__olPwCache, this)">复制密码</button>'
+            + '<br><span class="hint">步骤：打开 OpenList → 管理 → 存储 → 添加网盘（建议关「Web 代理」、WebDAV 选「302 重定向」）→ 回到本页自动扫描即可。</span>';
+          acts.innerHTML = '<button type="button" class="btn btn-secondary btn-sm" data-act="restart" onclick="controlLocalOl(this.dataset.act)">重启</button>'
+            + '<button type="button" class="btn btn-danger btn-sm" data-act="stop" onclick="controlLocalOl(this.dataset.act)">停止</button>';
+        }} else {{
+          acts.innerHTML = '<button type="button" class="btn btn-secondary btn-sm" onclick="loadLocalOlStatus(false)">刷新状态</button>';
+        }}
+        info.innerHTML = infoHtml;
+        info.classList.remove('hidden');
+        if (st.saved_openlist_url) document.getElementById('openlist_url').value = st.saved_openlist_url;
+        if (st.saved_openlist_token) document.getElementById('openlist_token').value = st.saved_openlist_token;
+        if (st.saved_openlist_path) document.getElementById('openlist_path').value = st.saved_openlist_path;
+      }} else if (st.installed && st.managed) {{
+        badge.className = 'badge badge-queued';
+        badge.textContent = '已安装（未运行）';
+        opts.classList.add('hidden');
+        info.innerHTML = '检测到本机托管 OpenList 已安装在 <code>' + escHtml(st.bin_path) + '</code>，点击右侧按钮启动。';
+        info.classList.remove('hidden');
+        acts.innerHTML = '<button type="button" class="btn btn-primary btn-sm" data-act="start" onclick="controlLocalOl(this.dataset.act)">启动 OpenList</button>';
+      }} else {{
+        badge.className = 'badge badge-neutral';
+        badge.textContent = '未检测到可用 OpenList（' + escHtml(st.arch || 'linux') + '）';
+        opts.classList.remove('hidden');
+        info.classList.add('hidden');
+        acts.innerHTML = '<button type="button" class="btn btn-secondary btn-sm" onclick="loadLocalOlStatus(false)">重新检测</button>';
+      }}
+    }}
+    async function loadLocalOlStatus(includeSecrets){{
+      try {{
+        const qs = includeSecrets ? '?include_secrets=1' : '';
+        const r = await fetch('/api/openlist-local/status' + qs, {{cache:'no-store'}});
+        if (!r.ok) return;
+        const st = await r.json();
+        const wasInst = !!__olInstTimer;
+        renderLocalOlStatus(st);
+        if (wasInst && !(st.install && st.install.installing) && st.reachable) {{
+          // 安装刚完成：拉取最新 Token/密码并开启自动扫描存储
+          const r2 = await fetch('/api/openlist-local/status?include_secrets=1', {{cache:'no-store'}});
+          if (r2.ok) {{
+            const st2 = await r2.json();
+            renderLocalOlStatus(st2);
+            document.getElementById('storage-sel').value = 'openlist';
+            document.getElementById('openlist_link_mode').value = 'proxy_302';
+            const delOld = document.querySelector('input[name="openlist_delete_old"]');
+            if (delOld) delOld.checked = true;
+            const asTask = document.querySelector('input[name="openlist_as_task"]');
+            if (asTask) asTask.checked = false;
+          }}
+          const autoChk = document.getElementById('ol-auto-scan');
+          if (autoChk) {{ autoChk.checked = true; toggleOlAutoScan(); }}
+          scanOlStorages(true);
+        }}
+      }} catch(e) {{}}
+    }}
+    async function installLocalOl(){{
+      const btn = document.getElementById('ol-inst-btn');
+      if (btn) btn.disabled = true;
+      const body = new URLSearchParams({{
+        port: document.getElementById('ol-inst-port').value || '5244',
+        admin_password: document.getElementById('ol-inst-pw').value || '',
+        mirror_prefix: document.getElementById('ol-inst-mirror').value || '',
+      }});
+      try {{
+        const r = await fetch('/api/openlist-local/install', {{method:'POST', body}});
+        const d = await r.json();
+        if (!d.ok) {{
+          alert(d.msg || '启动安装失败');
+          if (btn) btn.disabled = false;
+          return;
+        }}
+        document.getElementById('ol-install-opts').classList.add('hidden');
+        document.getElementById('ol-install-prog').classList.remove('hidden');
+        document.getElementById('ol-prog-bar').style.background = 'var(--primary,#2563eb)';
+        if (!__olInstTimer) __olInstTimer = setInterval(() => loadLocalOlStatus(false), 1500);
+        loadLocalOlStatus(false);
+      }} catch(e) {{
+        alert('请求失败：' + e);
+        if (btn) btn.disabled = false;
+      }}
+    }}
+    async function controlLocalOl(action){{
+      try {{
+        const r = await fetch('/api/openlist-local/control', {{method:'POST', body: new URLSearchParams({{action}})}});
+        const d = await r.json();
+        document.getElementById('ol-scan-msg').textContent = d.msg || '';
+        loadLocalOlStatus(true);
+      }} catch(e) {{
+        document.getElementById('ol-scan-msg').textContent = '操作失败：' + e;
+      }}
+    }}
+    async function optimizeOlStorage(id){{
+      const olUrl = document.getElementById('openlist_url').value.trim();
+      const olTok = document.getElementById('openlist_token').value.trim();
+      try {{
+        const r = await fetch('/api/openlist-local/optimize', {{
+          method:'POST',
+          body: new URLSearchParams({{storage_id: String(id), openlist_url: olUrl, openlist_token: olTok}}),
+        }});
+        const d = await r.json();
+        document.getElementById('ol-scan-msg').textContent = d.msg || '';
+        if (d.ok) scanOlStorages(true);
+      }} catch(e) {{
+        document.getElementById('ol-scan-msg').textContent = '优化失败：' + e;
+      }}
+    }}
+    async function scanOlStorages(silent){{
+      const msgEl = document.getElementById('ol-scan-msg');
+      const listEl = document.getElementById('ol-scan-list');
+      const olUrl = document.getElementById('openlist_url').value.trim();
+      const olTok = document.getElementById('openlist_token').value.trim();
+      if (!olUrl || !olTok) {{
+        if (!silent) msgEl.textContent = '请先填写 OpenList 地址和 Token（或先一键安装）';
+        return;
+      }}
+      if (!silent) msgEl.textContent = '正在扫描存储…';
+      try {{
+        const r = await fetch('/api/openlist-local/scan', {{
+          method:'POST',
+          body: new URLSearchParams({{openlist_url: olUrl, openlist_token: olTok, auto_apply: '1'}}),
+        }});
+        const d = await r.json();
+        msgEl.textContent = d.msg || '';
+        if (!d.ok) {{
+          listEl.innerHTML = '';
+          return;
+        }}
+        if (d.applied_path) {{
+          document.getElementById('openlist_path').value = d.applied_path;
+          const autoChk = document.getElementById('ol-auto-scan');
+          if (autoChk) {{ autoChk.checked = false; toggleOlAutoScan(); }}
+        }}
+        const arr = d.storages || [];
+        if (!arr.length) {{
+          listEl.innerHTML = '<div class="hint">暂未发现挂载的网盘。添加到 OpenList 后，开启上方「自动轮询检测」即可自动识别。</div>';
+          return;
+        }}
+        listEl.innerHTML = arr.map(s => {{
+          const stTag = s.disabled
+            ? '<span class="badge badge-queued">已禁用</span>'
+            : (s.optimal === true
+              ? '<span class="badge badge-ok">已优化 302</span>'
+              : (s.optimal === false
+                ? '<span class="badge badge-fail">需优化</span>'
+                : '<span class="badge badge-neutral">可用</span>'));
+          const optBtn = s.can_optimize
+            ? '<button type="button" class="btn btn-primary btn-sm" onclick="optimizeOlStorage(' + Number(s.id) + ')">一键优化为 302</button>'
+            : '';
+          const pickBtn = (!s.disabled && s.mount_path !== '/')
+            ? '<button type="button" class="btn btn-secondary btn-sm" data-dir="' + escHtml(s.mount_path) + '" onclick="pickOlDir(this.dataset.dir)">设为上传目录</button>'
+            : '';
+          const issueTxt = (s.issues && s.issues.length) ? ('<div class="hint" style="color:var(--fail)">⚠ ' + escHtml(s.issues.join('；')) + '</div>') : '';
+          return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid #e2e8f0;flex-wrap:wrap">'
+            + '<div><code>' + escHtml(s.mount_path) + '</code> <span class="hint">' + escHtml(s.driver || '') + '</span> ' + stTag + issueTxt + '</div>'
+            + '<div class="btn-group">' + optBtn + pickBtn + '</div></div>';
+        }}).join('');
+      }} catch(e) {{
+        if (!silent) msgEl.textContent = '扫描失败：' + e;
+      }}
+    }}
+    function toggleOlAutoScan(){{
+      const on = document.getElementById('ol-auto-scan').checked;
+      if (__olScanTimer) {{
+        clearInterval(__olScanTimer);
+        __olScanTimer = null;
+      }}
+      if (on) {{
+        scanOlStorages(true);
+        __olScanTimer = setInterval(() => scanOlStorages(true), 5000);
+      }}
+    }}
     document.getElementById('settings-form').addEventListener('input', () => {{
       const h = document.getElementById('dirty-hint');
       if (h) h.textContent = '有未保存的更改';
     }});
+    loadLocalOlStatus(true);
     </script>
     """.format(
         st_ol="selected" if is_ol else "",

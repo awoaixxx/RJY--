@@ -54,6 +54,8 @@ bash /opt/ipa-source-manager/scripts/update.sh
 
 ## OpenList 配置教程（189 / 115 / 夸克 / 阿里 / OneDrive / R2 通用）
 
+> **懒人一键方案**：登录 RJY 后台 → **设置 → OpenList** → 若未检测到本机 OpenList，直接点 **「一键安装并启动 OpenList（自动开启 302 配置）」**。后台会自动下载官方 Linux 二进制（`amd64`/`arm64`）到 `data/openlist/`（无需 `sudo`），自动生成密码、提取 Token、开启「动态 `/dl/` 302 代理」并设好重启自启；你只需点开 OpenList 添加网盘，回到后台即可**自动轮询扫描挂载目录**，若某个存储未关「Web 代理」或不是「302 重定向」，还支持**一键优化为 302**。
+
 1. **挂载网盘：关闭代理 + 开启 302 重定向**
    - 进入 OpenList 后台 → **存储** → 添加或编辑你的网盘。
    - **Web 代理**：关闭（`off`）。

@@ -29,6 +29,32 @@ def _api_json(ol_url, token, api_path, payload, timeout=60):
         return json.loads(r.read().decode("utf-8", "ignore") or "{}")
 
 
+def _api_get_json(ol_url, token, api_path, timeout=30):
+    ol = config.validate_http_url(ol_url).rstrip("/")
+    req = urllib.request.Request(
+        ol + api_path,
+        method="GET",
+        headers={
+            "Authorization": (token or "").strip(),
+            "User-Agent": config.USER_AGENT,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "ignore") or "{}")
+
+
+def admin_list_storages(ol_url, token, timeout=20):
+    return _api_get_json(ol_url, token, "/api/admin/storage/list", timeout=timeout)
+
+
+def admin_get_storage(ol_url, token, storage_id, timeout=20):
+    return _api_get_json(ol_url, token, "/api/admin/storage/get?id=" + urllib.parse.quote(str(storage_id)), timeout=timeout)
+
+
+def admin_update_storage(ol_url, token, storage_obj, timeout=25):
+    return _api_json(ol_url, token, "/api/admin/storage/update", storage_obj, timeout=timeout)
+
+
 def fs_list(ol_url, token, dir_path, refresh=True, timeout=60):
     return _api_json(ol_url, token, "/api/fs/list", {"path": dir_path or "/", "refresh": bool(refresh)}, timeout=timeout)
 

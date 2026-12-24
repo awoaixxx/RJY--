@@ -9,7 +9,7 @@ import time
 import urllib.request
 from datetime import datetime
 
-from . import config, db, ipa_cleaner, openlist, source_sync
+from . import config, db, ipa_cleaner, openlist, openlist_local, source_sync
 
 _wake_event = threading.Event()
 _started = False
@@ -525,6 +525,7 @@ def start_background_threads():
         _started = True
         threading.Thread(target=worker_loop, daemon=True, name="rjy-worker").start()
         threading.Thread(target=scheduler_loop, daemon=True, name="rjy-scheduler").start()
+        threading.Thread(target=openlist_local.ensure_autostart, daemon=True, name="rjy-ol-autostart").start()
 
 
 def wake_worker():

@@ -732,13 +732,25 @@ def page_sources(sources):
     }
     async function testUpstream(){
       const el = document.getElementById('src-test-res');
-      el.className = 'test-result'; el.textContent = '测试中…';
+      const btn = document.querySelector('#source-form button[onclick="testUpstream()"]');
+      el.className = 'test-result'; el.textContent = '测试中（最多等待 25 秒）…';
+      if (btn) btn.disabled = true;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 25000);
       const body = new URLSearchParams({url: document.getElementById('src-url').value, udid: document.getElementById('src-udid').value});
       try {
-        const r = await fetch('/api/test-source', {method:'POST', body});
-        const d = await r.json();
+        const r = await fetch('/api/test-source', {method:'POST', body, signal: ctrl.signal});
+        const txt = await r.text();
+        let d;
+        try { d = JSON.parse(txt); } catch(e) { throw new Error('HTTP ' + r.status + ' ' + txt.slice(0, 80)); }
         el.textContent = d.msg; el.className = 'test-result ' + (d.ok ? 'ok' : 'err');
-      } catch(e) { el.textContent = '请求失败：' + e; el.className = 'test-result err'; }
+      } catch(e) {
+        el.textContent = (e && e.name === 'AbortError') ? '请求超时（25s），请检查服务器网络或查看运行日志' : ('请求失败：' + e);
+        el.className = 'test-result err';
+      } finally {
+        clearTimeout(timer);
+        if (btn) btn.disabled = false;
+      }
     }
     </script>
     """.replace("__ROWS__", rows or '<tr><td colspan="6" class="empty">还没有配置上游软件源，点击右上角「+ 新增上游源」开始。</td></tr>')
@@ -825,6 +837,14 @@ def page_apps_upstream(ctx):
         )
 
     err_html = '<div class="alert alert-err"><span>{}</span><a href="/sources">管理上游源</a></div>'.format(esc(err)) if err else ""
+    warming_names = ctx.get("warming_names") or []
+    warming_html = ""
+    if warming_names:
+        warming_html = (
+            '<div class="alert alert-warn"><span>正在后台首次拉取上游源（{}），已启用 gzip 压缩与磁盘缓存；页面每 3 秒自动刷新…</span>'
+            '<a href="/apps">立即刷新</a></div>'
+            '<script>setTimeout(()=>location.reload(),3000);</script>'
+        ).format(esc("、".join(warming_names)))
     return """
     <div class="page-head">
       <div><h1 class="page-title">应用库</h1><p class="page-sub">{subtitle}</p></div>
@@ -833,6 +853,7 @@ def page_apps_upstream(ctx):
         <a href="/apps?tab=library">已收录 ({n_lib})</a>
       </div>
     </div>
+    {warming}
     {err}
     <div class="card">
       <form method="get" action="/apps" class="toolbar">
@@ -912,7 +933,7 @@ def page_apps_upstream(ctx):
     }}
     </script>
     """.format(
-        subtitle=esc(ctx["subtitle"]), n_lib=ctx["n_lib"], err=err_html,
+        subtitle=esc(ctx["subtitle"]), n_lib=ctx["n_lib"], warming=warming_html, err=err_html,
         options=options, type_options=type_options,
         sort_desc="selected" if sort_dir != "asc" else "",
         sort_asc="selected" if sort_dir == "asc" else "",

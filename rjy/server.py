@@ -442,10 +442,17 @@ class Handler(BaseHTTPRequestHandler):
         target_sources = [s for s in sources if str(s["id"]) == sel_id] if sel_id != "0" else sources
         all_apps = []
         errors = []
+        warming_names = []
         cache_note = ""
         for src in target_sources:
             try:
-                _, apps, st, age = source_sync.fetch_source_apps(src, use_cache=not refresh, include_meta=True)
+                if refresh:
+                    _, apps, st, age = source_sync.fetch_source_apps(src, use_cache=False, include_meta=True, timeout=25)
+                else:
+                    apps, st, age = source_sync.get_cached_apps_nonblocking(src)
+                    if apps is None:
+                        warming_names.append(src["name"])
+                        continue
                 all_apps.extend(apps)
                 if not cache_note:
                     cache_note = "{} ({}s)".format(st, age)
@@ -482,6 +489,7 @@ class Handler(BaseHTTPRequestHandler):
             "kw": kw,
             "apps": show,
             "error": "；".join(errors),
+            "warming_names": warming_names,
             "synced": synced,
             "active": active,
             "n_lib": n_lib,
@@ -527,20 +535,26 @@ class Handler(BaseHTTPRequestHandler):
 
         # --- JSON API ---
         if path == "/api/test-source":
+            import time as _t
             raw_input = (form.get("url") or [""])[0].strip()
             udid = (form.get("udid") or [""])[0].strip()
+            t0 = _t.monotonic()
             try:
                 _, url = config.parse_source_input(raw_input)
-                raw = source_sync.fetch_raw_source(url, udid, use_cache=False)
+                raw = source_sync.fetch_raw_source(url, udid, use_cache=False, timeout=20)
                 n = len(raw.get("apps") or [])
+                elapsed = _t.monotonic() - t0
                 src_title = (raw.get("name") or "").strip()
                 if n > 0:
-                    suffix = "（{}）".format(src_title) if src_title else ""
+                    suffix = "（{}，{:.1f}s）".format(src_title, elapsed) if src_title else "（{:.1f}s）".format(elapsed)
                     self.send_json({"ok": True, "msg": "成功：返回 {} 个应用{}".format(n, suffix)})
                 else:
-                    self.send_json({"ok": False, "msg": "未解锁或无应用：message={}".format(raw.get("message", ""))})
+                    self.send_json({"ok": False, "msg": "未解锁或无应用：{:.1f}s，message={}".format(elapsed, raw.get("message", ""))})
             except Exception as e:
-                self.send_json({"ok": False, "msg": "测试失败：{}".format(repr(e)[:180])})
+                elapsed = _t.monotonic() - t0
+                msg = "测试失败（{:.1f}s）：{}".format(elapsed, repr(e)[:180])
+                db.log("上游测试失败：{}".format(msg), "err")
+                self.send_json({"ok": False, "msg": msg})
             return
 
         if path == "/api/test-openlist":
@@ -593,9 +607,11 @@ class Handler(BaseHTTPRequestHandler):
                     "sync_scope", "sync_limit", "target_dir", "plugins_extra", "exclude_apps", "auto_sync",
                 )}
                 saved_id = db.save_source(payload, source_id=sid)
-                source_sync.invalidate_cache(saved_id)
-                db.log("上游源已保存：{}".format(payload["name"]), "ok")
-                self.redirect(_flash_url("/sources", "上游源已保存", "ok"))
+                saved_src = db.get_source(saved_id)
+                if saved_src and saved_src.get("enabled"):
+                    source_sync.warm_source_async(saved_src)
+                db.log("上游源已保存：{}（正在后台预热缓存）".format(saved_src["name"] if saved_src else saved_id), "ok")
+                self.redirect(_flash_url("/sources", "上游源已保存，正在后台预热缓存", "ok"))
             except Exception as e:
                 self.redirect(_flash_url("/sources", "保存失败：{}".format(e), "err"))
             return

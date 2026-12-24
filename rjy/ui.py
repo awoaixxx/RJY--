@@ -326,6 +326,7 @@ def render_page(title, active_nav, body, flash=None):
         ("/", "dashboard", "仪表盘"),
         ("/sources", "sources", "上游源"),
         ("/apps", "apps", "应用库"),
+        ("/extract", "extract", "提取页"),
         ("/tasks", "tasks", "任务"),
         ("/settings", "settings", "设置"),
     ]
@@ -368,6 +369,149 @@ def render_login_page(error_msg=""):
         '<button type="submit" class="btn btn-primary" style="width:100%;margin-top:14px">登录后台</button>'
         '</form></div></div><script>{js}</script></body></html>'
     ).format(favicon=FAVICON_LINK, css=CSS, icon=BRAND_SVG, err=err_html, js=JS_COMMON)
+
+
+def render_extract_page(notice="", authed=False):
+    """融合自 CF Worker source-extract 的轻量快速软件源提取页。"""
+    notice_block = ""
+    if notice:
+        notice_block = (
+            '<div class="card" style="border:1px solid #fecaca;background:#fef2f2">'
+            '<div style="font-weight:700;color:#b91c1c;margin-bottom:4px">公告</div>'
+            '<div style="white-space:pre-wrap;font-size:13.5px;line-height:1.6;color:#7f1d1d">{}</div></div>'
+        ).format(esc(notice))
+    back_link = '<a href="/" class="btn btn-secondary btn-sm">返回后台</a>' if authed else ''
+    type_json = json.dumps(config.TYPE_MAP, ensure_ascii=False)
+    html_tpl = """<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+__FAVICON__<title>软件源提取 · IPA 软件源管理器</title><style>
+__CSS__
+.ext-item{display:flex;gap:12px;padding:12px 0;border-top:1px solid #f1f5f9;align-items:flex-start}
+.ext-item:first-child{border-top:0}
+.ext-item img{width:46px;height:46px;border-radius:10px;object-fit:cover;background:#f1f5f9;flex:none;border:1px solid rgba(15,23,42,.08)}
+.ext-desc{font-size:12.5px;color:var(--text-2);margin:4px 0;white-space:pre-wrap;word-break:break-word;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.ext-meta{font-size:12px;color:var(--text-3)}
+</style></head><body>
+<header class="topbar"><div class="topbar-inner">
+  <a href="/extract" class="brand"><span class="brand-badge">__BRAND__</span><span>软件源提取</span></a>
+  <div style="flex:1"></div>
+  __BACK_LINK__
+</div></header>
+<main class="container" style="max-width:920px">
+  __NOTICE__
+  <div class="card">
+    <div class="toolbar">
+      <button id="btn-go" class="btn btn-primary btn-sm" onclick="go(false)">刷新数据</button>
+      <button id="btn-force" class="btn btn-secondary btn-sm" onclick="go(true)">强制回源</button>
+      <button class="btn btn-secondary btn-sm" onclick="share()">复制本页链接</button>
+      <button class="btn btn-secondary btn-sm" onclick="copySource()">复制软件源地址</button>
+      <button class="btn btn-secondary btn-sm" onclick="copyLinks()">复制全部下载链接</button>
+    </div>
+    <div id="status" class="hint" style="margin-top:8px"></div>
+  </div>
+  <div class="card">
+    <div class="toolbar" style="margin-bottom:10px">
+      <select id="type" class="compact" onchange="render()"><option value="">全部分类</option></select>
+      <select id="sort" class="compact" onchange="render()"><option value="desc">时间降序</option><option value="asc">时间升序</option></select>
+      <input id="kw" placeholder="搜索名称 / Bundle ID / 简介关键词" oninput="debouncedRender()">
+    </div>
+    <div id="count" class="hint" style="margin-bottom:6px"></div>
+    <div id="list"></div>
+  </div>
+</main>
+<script>
+const LS_KEY = "rjy_extract_cache_v1";
+const TYPE = __TYPE_MAP__;
+const IS_AUTHED = __IS_AUTHED__;
+let all = [], cur = [], shown = 100, timer = null;
+const $ = id => document.getElementById(id);
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function fmtSize(s){s=+s||0;if(!s)return"";if(s>=1073741824)return(s/1073741824).toFixed(2)+" GB";if(s>=1048576)return(s/1048576).toFixed(1)+" MB";if(s>=1024)return(s/1024).toFixed(0)+" KB";return s+" B"}
+function prep(apps){
+  return apps.map(a=>({...a,_ts:Date.parse(a.versionDate||"")||0,_q:((a.name||"")+" "+(a.bundleIdentifier||"")+" "+(a.versionDescription||"")).toLowerCase()}));
+}
+function fillTypes(){
+  const prev = $("type").value;
+  const types = [...new Set(all.map(a=>String(a.type??"1")))].sort();
+  $("type").innerHTML = '<option value="">全部分类</option>' + types.map(t=>'<option value="'+esc(t)+'">'+esc(TYPE[t]||("分类"+t))+'</option>').join("");
+  if (prev && types.includes(prev)) $("type").value = prev;
+}
+function hydrate(){
+  try{
+    const raw = localStorage.getItem(LS_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw);
+    if (!Array.isArray(saved.apps) || !saved.apps.length) return;
+    all = prep(saved.apps);
+    fillTypes(); render();
+    const age = Math.max(0, Math.round((Date.now()-(saved.ts||0))/1000));
+    $("status").textContent = "已秒开本地缓存 " + all.length + " 个（" + age + "s 前），正在检查更新…";
+  }catch(e){}
+}
+async function go(force){
+  const hasLocal = all.length > 0;
+  if (!hasLocal || force) $("status").textContent = force ? "正在强制回源…" : "正在拉取…";
+  $("btn-go").disabled = true; $("btn-force").disabled = true;
+  const t0 = performance.now();
+  try{
+    const r = await fetch("/extract?api=1" + (force ? "&refresh=1" : ""), {cache: force ? "no-store" : "default"});
+    const j = await r.json();
+    if (!r.ok || j.code !== 1){ $("status").textContent = "失败：" + (j.msg || r.status); return; }
+    const apps = (j.data && Array.isArray(j.data.apps)) ? j.data.apps : [];
+    all = prep(apps); fillTypes(); render();
+    const ms = Math.round(performance.now()-t0);
+    const xc = r.headers.get("X-Cache") || "";
+    const age = r.headers.get("X-Source-Age");
+    const label = xc.includes("STALE") ? "缓存秒开(后台更新中)" : xc.includes("HIT") ? "缓存命中" : xc==="REFRESH" ? "已强制回源" : "最新拉取";
+    $("status").textContent = "已拉取 " + all.length + " 个 · " + ms + "ms · " + label + (age ? " · 源龄 " + age + "s" : "");
+    try{ localStorage.setItem(LS_KEY, JSON.stringify({ts: Date.now(), apps})); }catch(e){}
+  }catch(e){
+    $("status").textContent = hasLocal ? "更新失败（继续显示本地缓存）：" + e : "失败：" + e;
+  }finally{
+    $("btn-go").disabled = false; $("btn-force").disabled = false;
+  }
+}
+function debouncedRender(){ clearTimeout(timer); timer = setTimeout(render, 120); }
+function render(){
+  const t = $("type").value, kw = $("kw").value.trim().toLowerCase(), asc = $("sort").value === "asc";
+  let f = all.filter(a => (!t || String(a.type)===t) && (!kw || a._q.includes(kw)));
+  f = asc ? f.slice().reverse() : f;
+  $("count").textContent = "共 " + f.length + " 个（全部 " + all.length + " 个）";
+  cur = f; shown = 100; renderList();
+}
+function renderList(){
+  $("list").innerHTML = cur.slice(0, shown).map(a=>{
+    const dl = a.downloadURL ? ('<a class="btn btn-primary btn-sm" href="'+esc(a.shortCode ? ("/s/"+a.shortCode) : a.downloadURL)+'" target="_blank" rel="noopener">下载</a>') : '<span class="badge badge-neutral">未解锁</span>';
+    const syncBtn = (IS_AUTHED && a.downloadURL && a.source_id)
+      ? '<form method="post" action="/run-one" style="margin:0"><input type="hidden" name="source_id" value="'+esc(a.source_id)+'"><input type="hidden" name="name" value="'+esc(a.name)+'"><input type="hidden" name="bundle_id" value="'+esc(a.bundleIdentifier||"")+'"><input type="hidden" name="version" value="'+esc(a.version)+'"><input type="hidden" name="mode" value="deep"><button class="btn btn-secondary btn-sm" type="submit">同步</button></form>'
+      : '';
+    return '<div class="ext-item">'
+      + (a.iconURL ? '<img loading="lazy" decoding="async" src="'+esc(a.iconURL)+'" onerror="this.remove()">' : '')
+      + '<div style="flex:1;min-width:0"><div style="font-weight:600;font-size:15px">'+esc(a.name)+' <span class="badge badge-neutral">v'+esc(a.version||"-")+'</span></div>'
+      + (a.versionDescription ? '<div class="ext-desc">'+esc(a.versionDescription)+'</div>' : '')
+      + '<div class="ext-meta">'+esc(a.versionDate||"")+' · '+esc(TYPE[String(a.type)]||"")+(fmtSize(a.size)?' · '+fmtSize(a.size):'')+'</div></div>'
+      + '<div class="btn-group">'+syncBtn+dl+'</div></div>';
+  }).join("") + (cur.length > shown ? '<button class="btn btn-secondary" style="width:100%;margin-top:8px" onclick="shown+=100;renderList()">再显示 100 个（已显示 '+shown+' / 共 '+cur.length+'）</button>' : '<div class="empty">'+(cur.length?'':'没有匹配的应用')+'</div>');
+}
+function copyStr(s, ok){
+  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(s).then(()=>$("status").textContent=ok).catch(()=>prompt("复制内容",s)); }
+  else { prompt("复制内容", s); }
+}
+function share(){ copyStr(location.origin + "/extract", "提取页链接已复制"); }
+function copySource(){ copyStr(location.origin + "/appstore", "软件源地址已复制"); }
+function copyLinks(){ const s = all.map(a=>a.downloadURL).filter(Boolean).join("\\n"); copyStr(s, "已复制 " + s.split("\\n").filter(Boolean).length + " 条下载链接"); }
+hydrate(); go(false);
+</script></body></html>"""
+    return (
+        html_tpl
+        .replace("__FAVICON__", FAVICON_LINK)
+        .replace("__CSS__", CSS)
+        .replace("__BRAND__", BRAND_SVG)
+        .replace("__BACK_LINK__", back_link)
+        .replace("__NOTICE__", notice_block)
+        .replace("__TYPE_MAP__", type_json)
+        .replace("__IS_AUTHED__", "true" if authed else "false")
+    )
 
 
 def page_dashboard(ctx):
@@ -599,6 +743,10 @@ def page_sources(sources):
 def page_apps_upstream(ctx):
     sources = ctx["sources"]
     sel_id = ctx["selected_source_id"]
+    sel_type = ctx.get("selected_type") or ""
+    types_present = ctx.get("types_present") or []
+    unlocked_only = bool(ctx.get("unlocked_only"))
+    sort_dir = ctx.get("sort_dir") or "desc"
     kw = ctx["kw"]
     apps = ctx["apps"]
     err = ctx["error"]
@@ -609,6 +757,12 @@ def page_apps_upstream(ctx):
         '<option value="{}" {}>{}</option>'.format(s["id"], "selected" if str(s["id"]) == str(sel_id) else "", esc(s["name"]))
         for s in sources
     )
+    type_options = '<option value="">全部分类</option>' + "".join(
+        '<option value="{}" {}>{}</option>'.format(
+            esc(t), "selected" if t == sel_type else "", esc(config.TYPE_MAP.get(t, "分类" + t))
+        )
+        for t in types_present
+    )
 
     rows = ""
     for a in apps:
@@ -616,39 +770,54 @@ def page_apps_upstream(ctx):
         ver = a["version"]
         bid = a["bundleIdentifier"]
         sid = a.get("_source_id") or 0
+        app_type = str(a.get("type") or "1")
+        type_label = config.TYPE_MAP.get(app_type, "")
+        unlocked = bool(a.get("_unlocked", True))
         key = (bid or name, ver)
         if key in active:
             st_html = status_badge(active[key])
         elif key in synced:
             st_html = '<span class="badge badge-ok">已收录</span>'
+        elif not unlocked:
+            st_html = '<span class="badge badge-queued">未解锁</span>'
         else:
             st_html = '<span class="badge badge-neutral">未收录</span>'
 
         app_payload = esc(json.dumps({"url": a.get("downloadURL", ""), "name": name, "version": ver}, ensure_ascii=False))
+        action_html = ""
+        if unlocked:
+            action_html = (
+                '<button type="button" class="btn btn-secondary btn-sm" onclick=\'scanApp({})\'>扫描插件</button>'
+                '<form method="post" action="/run-one" data-loading="提交中…" style="margin:0">'
+                '<input type="hidden" name="source_id" value="{}"><input type="hidden" name="name" value="{}">'
+                '<input type="hidden" name="bundle_id" value="{}"><input type="hidden" name="version" value="{}">'
+                '<input type="hidden" name="mode" value="deep"><button class="btn btn-primary btn-sm" type="submit">深度移除</button></form>'
+                '<form method="post" action="/run-one" data-loading="提交中…" style="margin:0">'
+                '<input type="hidden" name="source_id" value="{}"><input type="hidden" name="name" value="{}">'
+                '<input type="hidden" name="bundle_id" value="{}"><input type="hidden" name="version" value="{}">'
+                '<input type="hidden" name="mode" value="passthrough"><button class="btn btn-secondary btn-sm" type="submit">原样搬运</button></form>'
+            ).format(
+                app_payload,
+                sid, esc(name), esc(bid), esc(ver),
+                sid, esc(name), esc(bid), esc(ver),
+            )
+        else:
+            action_html = '<span class="hint">需配置 UDID 解锁</span>'
         rows += (
             '<tr>'
-            '<td><div class="app-cell">{}<div><div class="app-name">{}</div><div class="app-meta">{} · {}</div></div></div></td>'
+            '<td><div class="app-cell">{}<div><div class="app-name">{} {}</div><div class="app-meta">{} · {}</div></div></div></td>'
             '<td class="num"><span class="badge badge-neutral">{}</span></td>'
             '<td class="num">{}</td>'
             '<td class="num" style="color:var(--text-3)">{}</td>'
             '<td>{}</td>'
-            '<td style="text-align:right"><div class="btn-group">'
-            '<button type="button" class="btn btn-secondary btn-sm" onclick=\'scanApp({})\'>扫描插件</button>'
-            '<form method="post" action="/run-one" data-loading="提交中…" style="margin:0">'
-            '<input type="hidden" name="source_id" value="{}"><input type="hidden" name="name" value="{}">'
-            '<input type="hidden" name="bundle_id" value="{}"><input type="hidden" name="version" value="{}">'
-            '<input type="hidden" name="mode" value="deep"><button class="btn btn-primary btn-sm" type="submit">深度移除</button></form>'
-            '<form method="post" action="/run-one" data-loading="提交中…" style="margin:0">'
-            '<input type="hidden" name="source_id" value="{}"><input type="hidden" name="name" value="{}">'
-            '<input type="hidden" name="bundle_id" value="{}"><input type="hidden" name="version" value="{}">'
-            '<input type="hidden" name="mode" value="passthrough"><button class="btn btn-secondary btn-sm" type="submit">原样搬运</button></form>'
-            '</div></td></tr>'
+            '<td style="text-align:right"><div class="btn-group">{}</div></td></tr>'
         ).format(
-            app_icon_html(name, a.get("iconURL", "")), esc(name), esc(bid or "无 BundleID"), esc(a.get("_source_name") or ""),
+            app_icon_html(name, a.get("iconURL", "")),
+            esc(name),
+            '<span class="badge badge-neutral" style="font-size:11px;padding:1px 6px">{}</span>'.format(esc(type_label)) if type_label else "",
+            esc(bid or "下载时从 Info.plist 提取"), esc(a.get("_source_name") or ""),
             esc(ver), esc(config.format_size(a.get("size"))), esc((a.get("versionDate") or "")[:10] or "—"),
-            st_html, app_payload,
-            sid, esc(name), esc(bid), esc(ver),
-            sid, esc(name), esc(bid), esc(ver),
+            st_html, action_html,
         )
 
     err_html = '<div class="alert alert-err"><span>{}</span><a href="/sources">管理上游源</a></div>'.format(esc(err)) if err else ""
@@ -664,8 +833,11 @@ def page_apps_upstream(ctx):
     <div class="card">
       <form method="get" action="/apps" class="toolbar">
         <select name="source_id" class="compact" onchange="this.form.submit()">{options}</select>
-        <input name="q" value="{kw}" placeholder="搜索应用名或 Bundle ID，留空展示最新更新">
-        <button class="btn btn-primary" type="submit">搜索</button>
+        <select name="type" class="compact" onchange="this.form.submit()">{type_options}</select>
+        <select name="sort" class="compact" onchange="this.form.submit()"><option value="desc" {sort_desc}>时间降序</option><option value="asc" {sort_asc}>时间升序</option></select>
+        <input name="q" value="{kw}" placeholder="搜索应用名 / Bundle ID / 简介">
+        <label style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;font-weight:500"><input type="checkbox" name="unlocked" value="1" {chk_unlocked} onchange="this.form.submit()" style="width:auto">仅已解锁</label>
+        <button class="btn btn-primary" type="submit">筛选</button>
         <a href="/apps?source_id={sel_id}&refresh=1{q_suffix}" class="btn btn-secondary">刷新缓存</a>
       </form>
     </div>
@@ -737,7 +909,11 @@ def page_apps_upstream(ctx):
     </script>
     """.format(
         subtitle=esc(ctx["subtitle"]), n_lib=ctx["n_lib"], err=err_html,
-        options=options, kw=esc(kw), sel_id=esc(sel_id),
+        options=options, type_options=type_options,
+        sort_desc="selected" if sort_dir != "asc" else "",
+        sort_asc="selected" if sort_dir == "asc" else "",
+        chk_unlocked="checked" if unlocked_only else "",
+        kw=esc(kw), sel_id=esc(sel_id),
         q_suffix=("&q=" + esc(kw)) if kw else "",
         rows=rows or '<tr><td colspan="6" class="empty">没有匹配的应用（或尚未配置启用上游源）。</td></tr>',
     )
@@ -1129,6 +1305,26 @@ def page_settings(s, resolved_base):
       </div>
 
       <div class="card">
+        <div class="card-head"><div><h2 class="card-title">上游源兼容与提取页（融合 CF source-extract）</h2><p class="card-desc">适配 <code>app.iosxin.top/appstore</code>（全能签 / 轻松签）格式，支持 <code>/appstore</code>、<code>/s/&lt;短码&gt;</code> 与 <code>/extract</code> 提取页</p></div></div>
+        <div class="form-grid">
+          <div class="field full check-grid">
+            <label class="check-item"><input type="checkbox" name="skip_type_zero" value="1" {chk_skip_t0}><div><b>过滤公告/推广项（type=0）</b><span>跳过上游 <code>nsk-sign://</code> 跳转与证书推广条目</span></div></label>
+            <label class="check-item"><input type="checkbox" name="skip_locked" value="1" {chk_skip_lock}><div><b>同步时跳过未解锁应用（lock=1）</b><span>未填 UDID 或无有效 http 下载地址时自动跳过</span></div></label>
+            <label class="check-item"><input type="checkbox" name="extract_public" value="1" {chk_ext_pub}><div><b>公开访问 /extract 提取页与接口</b><span>关闭时需登录后台才能访问；开启后可替代 CF Worker 对外提供浏览与下载</span></div></label>
+          </div>
+          <div class="field full">
+            <label for="strip_desc_keywords">简介推广词脱敏名单（一行一个）</label>
+            <textarea id="strip_desc_keywords" name="strip_desc_keywords" rows="3" placeholder="填写需要自动从应用简介中移除的域名、QQ 或微信号">{strip_desc_keywords}</textarea>
+          </div>
+          <div class="field full">
+            <label for="extract_notice">提取页公告提示</label>
+            <textarea id="extract_notice" name="extract_notice" rows="3">{extract_notice}</textarea>
+          </div>
+          <div class="field full"><span class="hint">兼容路由：<code>{resolved}/appstore</code>、<code>{resolved}/appstore.json</code>（均支持 CORS 与 <code>?udid=</code>）、<code>{resolved}/s/&lt;12位hex&gt;</code>（短链 302）、<code>{resolved}/extract</code>（提取页，<code>?api=1</code> / <code>?format=json</code> / <code>?refresh=1</code>）</span></div>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="card-head"><div><h2 class="card-title">软件源发布与访问控制</h2><p class="card-desc">自定义对外下发的软件源元信息与 UDID 订阅限制</p></div></div>
         <div class="form-grid">
           <div class="field"><label for="source_name">软件源名称</label><input id="source_name" name="source_name" value="{source_name}"></div>
@@ -1137,7 +1333,7 @@ def page_settings(s, resolved_base):
           <div class="field full"><label for="announcement">公告 / 副标题</label><textarea id="announcement" name="announcement" rows="2">{announcement}</textarea></div>
           <div class="field"><label for="deploy_source_url">部署源地址（优先级最高，可选）</label><input id="deploy_source_url" name="deploy_source_url" value="{deploy_source_url}" placeholder="https://example.com/appstore.json"></div>
           <div class="field"><label for="public_base">对外基础地址（备用，留空自动识别）</label><input id="public_base" name="public_base" value="{public_base}" placeholder="https://example.com"></div>
-          <div class="field full"><span class="hint">当前生效订阅地址：<code>{resolved}/appstore.json</code></span></div>
+          <div class="field full"><span class="hint">当前生效订阅地址：<code>{resolved}/appstore.json</code> 或 <code>{resolved}/appstore</code></span></div>
           <div class="field"><label for="unlock_enabled">UDID 订阅校验</label><select id="unlock_enabled" name="unlock_enabled"><option value="0" {ul_off}>关闭（公开订阅）</option><option value="1" {ul_on}>开启（仅名单内 UDID 可见并可下载 /dl/）</option></select></div>
           <div class="field full"><label for="unlock_udids">允许订阅的 UDID 名单（一行一个）</label><textarea id="unlock_udids" name="unlock_udids" rows="3" placeholder="留空不限制">{unlock_udids}</textarea></div>
         </div>
@@ -1230,6 +1426,11 @@ def page_settings(s, resolved_base):
         schedule_interval_hours=esc(s.get("schedule_interval_hours") or "6"),
         max_retries=esc(s.get("max_retries") or "1"),
         webhook_url=esc(s.get("webhook_url")),
+        chk_skip_t0=chk("skip_type_zero"),
+        chk_skip_lock=chk("skip_locked"),
+        chk_ext_pub=chk("extract_public"),
+        strip_desc_keywords=esc(s.get("strip_desc_keywords")),
+        extract_notice=esc(s.get("extract_notice")),
         source_name=esc(s.get("source_name")),
         source_identifier=esc(s.get("source_identifier") or "ipa-source-manager"),
         source_icon=esc(s.get("source_icon")),

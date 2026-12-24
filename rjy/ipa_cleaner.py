@@ -1,6 +1,7 @@
 """深度 IPA 插件移除与体检扫描引擎（支持 64-bit / 32-bit / FAT Mach-O，零第三方依赖）。"""
 
 import os
+import plistlib
 import shutil
 import struct
 import zipfile
@@ -524,3 +525,28 @@ def scan_ipa(ipa_path):
         "main_rpaths": main_rpaths,
         "dylib_deps": binary_loads[:30],
     }
+
+
+def read_ipa_info_plist(ipa_path):
+    """从 Payload/*.app/Info.plist 读取真实的 bundleIdentifier / 名称 / 版本（支持 XML 与二进制 plist）。"""
+    try:
+        with zipfile.ZipFile(ipa_path, "r") as zin:
+            target = None
+            for item in zin.infolist():
+                norm = item.filename.replace("\\", "/")
+                if norm.startswith("Payload/") and norm.endswith(".app/Info.plist") and norm.count("/") == 2:
+                    target = item
+                    break
+            if not target or target.file_size > 2 * 1024 * 1024:
+                return {}
+            data = plistlib.loads(zin.read(target.filename))
+            if not isinstance(data, dict):
+                return {}
+            return {
+                "bundle_id": str(data.get("CFBundleIdentifier") or "").strip(),
+                "version": str(data.get("CFBundleShortVersionString") or data.get("CFBundleVersion") or "").strip(),
+                "name": str(data.get("CFBundleDisplayName") or data.get("CFBundleName") or "").strip(),
+            }
+    except Exception:
+        return {}
+

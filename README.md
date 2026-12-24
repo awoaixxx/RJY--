@@ -63,6 +63,16 @@ python3 app.py
 - 内置**全链路自检**（列目录 → 测试小文件上传 → 校验 → 检查 `raw_url`/`sign` → 探测 `/d/` 302 → 自动删除测试文件）。
 - 新版上传成功后可自动调用 `/api/fs/remove` 清理网盘旧版本。
 
+### 4. 融合 CF `source-extract`（兼容 `app.iosxin.top/appstore` 格式）
+- **请求与容错**：采用 `CFNetwork/1492.0.1 Darwin/23.3.0` UA；容错解析带前导/尾随文本或单对象的 JSON；自动过滤 `type=0` 公告与 `nsk-sign://` 非安装包条目。
+- **自动补齐缺失 Bundle ID**：先从下载 URL 文件名提取（如 `app_5.2.8_com.demo.app.ipa`），下载后再读取 `Payload/*.app/Info.plist`（支持二进制与 XML plist）获取真实 `CFBundleIdentifier`。
+- **SWR + Singleflight 缓存**：5 分钟新鲜命中、5~30 分钟先秒回再后台静默刷新，并发回源自动合并，支持 `?refresh=1` 强制穿透。
+- **新增兼容路由**：
+  - `/appstore` 与 `/appstore.json`：同时输出兼容全能签/轻松签（`sourceicon` / `type` / `lock` / `payURL` / `unlockURL`）与 AltStore/Feather 的软件源 JSON（支持 CORS 与 `?udid=`）。
+  - `/s/<12位hex>`：与 CF Worker 一致的 SHA-256 前 12 位短链 302 跳转。
+  - `/extract`：轻量移动端提取页（支持 `localStorage` 秒开、分类/升降序/关键词检索、分页与一键加入同步队列），默认需登录，可在设置中开启公开；配套 `/extract?api=1` 与 `/extract?format=json`。
+- **环境变量**：支持 `DEFAULT_UPSTREAM_UDID` 提供默认上游解锁 UDID（不在代码中硬编码任何个人 UDID）。
+
 ## 运行测试
 
 ```bash

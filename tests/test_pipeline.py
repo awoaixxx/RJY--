@@ -428,8 +428,136 @@ def test_e2e_openlist_302_and_ui():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_cf_source_extract_fusion():
+    import plistlib
+    tmp = _use_temp_dirs()
+    try:
+        db.init_db()
+        # 1. Test Info.plist extraction (binary plist)
+        ipa_p = os.path.join(tmp, "plist_test.ipa")
+        raw_plist = plistlib.dumps({
+            "CFBundleIdentifier": "com.real.fromplist",
+            "CFBundleShortVersionString": "3.4.5",
+            "CFBundleDisplayName": "真实应用",
+        }, fmt=plistlib.FMT_BINARY)
+        with zipfile.ZipFile(ipa_p, "w") as z:
+            z.writestr("Payload/Real.app/Info.plist", raw_plist)
+        meta = ipa_cleaner.read_ipa_info_plist(ipa_p)
+        assert meta["bundle_id"] == "com.real.fromplist" and meta["version"] == "3.4.5", meta
+
+        # 2. Test iosxin URL bundleId extraction, strip_desc, exclude substring, short_code
+        assert config.extract_bundle_id_from_url("https://bq.iosxin.top/d/dir/%E5%BF%83%E5%8A%A8_5.2.8_com.cx.7711.ipa") == "com.cx.7711"
+        assert config.clean_description("看广告 promo.example.com 联系123456", "promo.example.com\n123456") == "看广告  联系"
+        assert config.matches_exclude({"name": "微信多开Pro"}, ["微信"]) is True
+        assert config.matches_exclude({"name": "WeChat Helper"}, ["wechat"]) is True
+        assert config.matches_exclude({"name": "Telegram"}, ["wechat"]) is False
+
+        # 3. Test tolerant JSON parsing + iosxin normalization
+        iosxin_sample = {
+            "name": "测试上游",
+            "sourceicon": "https://img.example.com/s.png",
+            "apps": [
+                {"name": "软件源公告", "type": 0, "version": "1.0", "lock": "0", "downloadURL": "nsk-sign://web?url=https://a.example.com", "size": "0"},
+                {"name": "微信分身", "type": 1, "version": "8.0", "lock": "0", "versionDate": "2026-12-24", "downloadURL": "https://cdn.example.com/wx.ipa", "size": "100"},
+                {"name": "锁定应用", "type": 2, "version": "1.0", "lock": "1", "versionDate": "2026-12-24", "downloadURL": "", "size": "200"},
+                {"name": "心动直播", "type": 1, "version": "5.2.8", "versionDate": "2026-12-24T12:00:00+08:00",
+                 "versionDescription": "好应用 promo.example.com", "lock": "0",
+                 "downloadURL": "https://cdn.example.com/%E5%BF%83%E5%8A%A8_5.2.8_com.cx.7711.ipa", "size": "50132418.56"},
+            ],
+        }
+        parsed = source_sync._parse_json_tolerant("BOM_PREFIX " + json.dumps(iosxin_sample))
+        assert len(parsed["apps"]) == 4
+
+        class MockIosxin(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                b = json.dumps(iosxin_sample).encode("utf-8")
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        ms = ThreadingHTTPServer(("127.0.0.1", 0), MockIosxin)
+        mp = ms.server_address[1]
+        threading.Thread(target=ms.serve_forever, daemon=True).start()
+
+        rs = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        rp = rs.server_address[1]
+        threading.Thread(target=rs.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{rp}"
+
+        db.set_settings_bulk({
+            "exclude_apps": "微信\nwechat",
+            "strip_desc_keywords": "promo.example.com",
+            "skip_type_zero": "1",
+            "skip_locked": "1",
+            "extract_public": "0",
+        })
+        sid = db.save_source({"name": "iosxin测试源", "url": f"http://127.0.0.1:{mp}/appstore", "sync_scope": "new_versions"})
+        src = db.get_source(sid)
+        _, apps, st_cache, _ = source_sync.fetch_source_apps(src, use_cache=False, include_meta=True)
+        # type=0 filtered; 3 remain
+        assert len(apps) == 3, apps
+        _, cands, _ = source_sync.select_sync_candidates(src, apps)
+        # 微信 excluded, 锁定应用 skipped -> only 心动直播 remains with extracted bundleId!
+        assert len(cands) == 1 and cands[0]["name"] == "心动直播"
+        assert cands[0]["bundleIdentifier"] == "com.cx.7711"
+        assert cands[0]["size"] == 50132418
+        assert "promo.example.com" not in cands[0]["versionDescription"]
+
+        class NoRedir(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl): return None
+        op = urllib.request.build_opener(NoRedir)
+
+        def get(path, method="GET"):
+            try:
+                r = op.open(urllib.request.Request(base + path, method=method))
+                return r.status, r.headers, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers, e.read()
+
+        # /extract private by default
+        assert get("/extract?api=1")[0] == 401
+        assert get("/extract")[0] == 302
+
+        # Enable public /extract
+        db.set_setting("extract_public", "1")
+        st, hdr, hb = get("/extract")
+        assert st == 200 and "软件源提取" in hb.decode("utf-8")
+        st, hdr, jb = get("/extract?api=1")
+        assert st == 200 and hdr.get("Access-Control-Allow-Origin") == "*"
+        api_d = json.loads(jb.decode("utf-8"))
+        assert api_d["code"] == 1 and len(api_d["data"]["apps"]) == 2, api_d
+        live_app = next(a for a in api_d["data"]["apps"] if a["name"] == "心动直播")
+        locked_app = next(a for a in api_d["data"]["apps"] if a["name"] == "锁定应用")
+        assert locked_app["downloadURL"] == "" and locked_app["shortCode"] == ""
+        sc = live_app["shortCode"]
+        assert len(sc) == 12
+
+        # /s/<shortCode> 302 redirect
+        st, hdr, _ = get(f"/s/{sc}")
+        assert st == 302 and "com.cx.7711.ipa" in hdr.get("Location", ""), (st, hdr.get("Location"))
+
+        # /appstore & /appstore.json dual routes + CORS OPTIONS
+        st, hdr, _ = get("/appstore", method="OPTIONS")
+        assert st == 204 and hdr.get("Access-Control-Allow-Origin") == "*"
+        st, hdr, jb = get("/appstore")
+        assert st == 200 and hdr.get("Access-Control-Allow-Origin") == "*"
+        as_obj = json.loads(jb.decode("utf-8"))
+        assert "sourceicon" in as_obj and as_obj["sourceURL"].endswith("/appstore")
+
+        # /extract?format=json sanitized output
+        st, _, jb = get("/extract?format=json")
+        raw_d = json.loads(jb.decode("utf-8"))
+        assert "apps" in raw_d and "sourceURL" not in raw_d
+
+        ms.shutdown()
+        rs.shutdown()
+        print("[PASS] CF source-extract fusion (iosxin schema, Info.plist, SWR/short-link, /appstore, /extract)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_deep_cleaner_and_scanner()
     test_v1_migration()
     test_e2e_openlist_302_and_ui()
+    test_cf_source_extract_fusion()
     print("ALL V2 TESTS PASSED")

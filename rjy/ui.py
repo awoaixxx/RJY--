@@ -668,10 +668,13 @@ def page_sources(sources):
         <form id="source-form" method="post" action="/sources/save">
           <input type="hidden" id="src-id" name="id" value="">
           <div class="form-grid">
-            <div class="field"><label for="src-name">来源名称</label><input id="src-name" name="name" required placeholder="例如：主站软件源"></div>
-            <div class="field"><label for="src-enabled">启用状态</label><select id="src-enabled" name="enabled"><option value="1">启用</option><option value="0">停用</option></select></div>
-            <div class="field full"><label for="src-url">软件源 JSON 地址</label><input id="src-url" name="url" type="url" required placeholder="https://example.com/appstore.json"></div>
+            <div class="field full">
+              <label for="src-url">软件源地址（直接粘贴链接即可）</label>
+              <input id="src-url" name="url" type="text" required placeholder="https://app.iosxin.top/appstore 或 名称 | 链接">
+              <span class="hint">支持 <code>/appstore</code>、<code>/appstore.json</code> 或任意源链接；不带名称时自动使用域名，如需备注可填 <code>名称 | 链接</code></span>
+            </div>
             <div class="field full"><label for="src-udid">上游解锁 UDID（可选）</label><input id="src-udid" name="udid" placeholder="上游源需要 ?udid= 解锁时填写"></div>
+            <div class="field"><label for="src-enabled">启用状态</label><select id="src-enabled" name="enabled"><option value="1">启用</option><option value="0">停用</option></select></div>
             <div class="field"><label for="src-mode">默认处理模式</label><select id="src-mode" name="process_mode"><option value="deep">深度移除插件</option><option value="passthrough">不移除（原样搬运上传）</option></select></div>
             <div class="field"><label for="src-dir">OpenList 专属子目录（可选）</label><input id="src-dir" name="target_dir" placeholder="留空使用全局默认目录"></div>
             <div class="field"><label for="src-scope">同步范围</label><select id="src-scope" name="sync_scope"><option value="new_versions">增量同步所有未收录新版本</option><option value="latest_day">仅同步最新一天</option><option value="manual">仅手动触发</option></select></div>
@@ -695,7 +698,6 @@ def page_sources(sources):
     function newSource(){
       document.getElementById('source-modal-title').textContent = '新增上游软件源';
       document.getElementById('src-id').value = '';
-      document.getElementById('src-name').value = '';
       document.getElementById('src-url').value = '';
       document.getElementById('src-udid').value = '';
       document.getElementById('src-enabled').value = '1';
@@ -712,8 +714,10 @@ def page_sources(sources):
     function editSource(s){
       document.getElementById('source-modal-title').textContent = '编辑上游软件源';
       document.getElementById('src-id').value = s.id;
-      document.getElementById('src-name').value = s.name || '';
-      document.getElementById('src-url').value = s.url || '';
+      let host = '';
+      try { host = new URL(s.url).host; } catch(e) {}
+      const val = (s.name && s.name !== host && s.name !== '未命名上游源') ? (s.name + ' | ' + (s.url || '')) : (s.url || '');
+      document.getElementById('src-url').value = val;
       document.getElementById('src-udid').value = s.udid || '';
       document.getElementById('src-enabled').value = String(s.enabled ? 1 : 0);
       document.getElementById('src-mode').value = s.process_mode || 'deep';

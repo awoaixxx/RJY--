@@ -1,11 +1,15 @@
-"""多上游软件源拉取、ESign/iosxin 与 AltStore 格式标准化、SWR+Singleflight 缓存、短链与源 JSON 生成。"""
+"""多上游软件源拉取、ESign/iosxin 与 AltStore 格式标准化、gzip + 内存/磁盘 SWR + Singleflight 缓存、短链与源 JSON 生成。"""
 
+import gzip
+import hashlib
 import json
+import os
 import re
 import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 
 from . import config, db
 
@@ -17,6 +21,42 @@ _inflight_lock = threading.Lock()
 # 短链映射表（O(1) 查表，覆盖上游提取直链 + 已收录条目）
 _short_map = {}
 _short_map_lock = threading.Lock()
+
+
+def _cache_dir():
+    d = os.path.join(config.DATA_DIR, "cache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _disk_cache_path(full_url):
+    h = hashlib.sha1(full_url.encode("utf-8")).hexdigest()[:20]
+    return os.path.join(_cache_dir(), "src_{}.json".format(h))
+
+
+def _save_disk_cache(full_url, data, ts_epoch):
+    try:
+        path = _disk_cache_path(full_url)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"url": full_url, "ts": ts_epoch, "data": data}, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _load_disk_cache(full_url):
+    try:
+        path = _disk_cache_path(full_url)
+        if not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if isinstance(obj, dict) and obj.get("url") == full_url and isinstance(obj.get("data"), dict):
+            return obj
+    except Exception:
+        pass
+    return None
 
 
 def invalidate_cache(source_id=None):
@@ -41,7 +81,6 @@ def resolve_short_code(code):
         dest = _short_map.get(code)
     if dest:
         return dest
-    # 兜底：从已收录条目动态计算并匹配
     for row in db.list_entries(include_hidden=False):
         try:
             meta = json.loads(row["data"] or "{}")
@@ -136,44 +175,81 @@ def normalize_upstream_app(raw, source_id=0, source_name="", strip_desc_keywords
     return app
 
 
-def _do_fetch_upstream(full_url):
+def _decompress_body(raw_bytes, encoding):
+    enc = (encoding or "").strip().lower()
+    if enc == "gzip":
+        return gzip.decompress(raw_bytes)
+    if enc == "deflate":
+        try:
+            return zlib.decompress(raw_bytes)
+        except zlib.error:
+            return zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+    return raw_bytes
+
+
+def _do_fetch_upstream(full_url, timeout=35):
     req = urllib.request.Request(
         full_url,
         headers={
             "User-Agent": config.USER_AGENT,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "close",
         },
     )
-    with urllib.request.urlopen(req, timeout=120) as r:
-        text = r.read().decode("utf-8", "ignore")
-    return _parse_json_tolerant(text)
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw_bytes = r.read()
+        encoding = r.headers.get("Content-Encoding", "")
+    decoded = _decompress_body(raw_bytes, encoding)
+    text = decoded.decode("utf-8", "ignore")
+    data = _parse_json_tolerant(text)
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    db.log("上游拉取成功：{} 项（传输 {}，解压 {}，{}ms）".format(
+        len(data.get("apps") or []),
+        config.format_size(len(raw_bytes)),
+        config.format_size(len(decoded)),
+        elapsed_ms,
+    ))
+    return data
 
 
-def _refresh_singleflight(key, full_url):
-    """Singleflight 并发合并：同源同时回源时仅发起 1 次上游 HTTP 请求。"""
+def is_refreshing(url, udid=""):
+    try:
+        full_url = _append_udid(url, udid)
+    except Exception:
+        return False
     with _inflight_lock:
-        entry = _inflight.get(key)
+        return full_url in _inflight
+
+
+def _refresh_singleflight(full_url, timeout=35):
+    """Singleflight 并发合并：以 full_url 为统一 key，保证测试/应用库/提取页共享缓存。"""
+    with _inflight_lock:
+        entry = _inflight.get(full_url)
         if entry is None:
             evt = threading.Event()
             entry = {"event": evt, "data": None, "error": None}
-            _inflight[key] = entry
+            _inflight[full_url] = entry
             owner = True
         else:
             owner = False
 
     if not owner:
-        entry["event"].wait(timeout=130)
+        entry["event"].wait(timeout=max(10, timeout + 5))
         if entry["error"] is not None:
             raise entry["error"]
+        if entry["data"] is None:
+            raise TimeoutError("等待上游拉取超时")
         return entry["data"]
 
     try:
-        data = _do_fetch_upstream(full_url)
-        now = time.monotonic()
+        data = _do_fetch_upstream(full_url, timeout=timeout)
+        now_epoch = time.time()
         with _cache_lock:
-            _cache[key] = {"url": full_url, "ts": now, "data": data}
-        # 顺便预热上游直链短码表，保证 /s/<12hex> O(1) 查表
+            _cache[full_url] = {"url": full_url, "ts": now_epoch, "data": data}
+        _save_disk_cache(full_url, data, now_epoch)
         register_short_urls([
             (a.get("downloadURL") or "").strip()
             for a in (data.get("apps") or [])
@@ -186,54 +262,73 @@ def _refresh_singleflight(key, full_url):
         raise
     finally:
         with _inflight_lock:
-            _inflight.pop(key, None)
+            _inflight.pop(full_url, None)
         entry["event"].set()
 
 
-def fetch_raw_source_with_meta(url, udid="", cache_key=None, use_cache=True):
-    """带 SWR 缓存与 Singleflight 的上游拉取，返回 (data, cache_state, age_sec)。"""
-    full_url = _append_udid(url, udid)
-    key = str(cache_key) if cache_key is not None else full_url
-    now = time.monotonic()
-
-    if not use_cache:
-        return _refresh_singleflight(key, full_url), "REFRESH", 0
-
-    with _cache_lock:
-        hit = _cache.get(key)
-        if hit and hit["url"] == full_url:
-            age = now - hit["ts"]
-            if age < config.UPSTREAM_CACHE_TTL:
-                return hit["data"], "MEM-HIT", int(age)
-            if age < config.UPSTREAM_STALE_TTL:
-                # 后台静默刷新 SWR
-                threading.Thread(target=_bg_refresh, args=(key, full_url), daemon=True).start()
-                return hit["data"], "MEM-STALE", int(age)
-
-    return _refresh_singleflight(key, full_url), "MISS", 0
-
-
-def _bg_refresh(key, full_url):
+def _bg_refresh(full_url, timeout=45):
     try:
-        _refresh_singleflight(key, full_url)
+        _refresh_singleflight(full_url, timeout=timeout)
+    except Exception as e:
+        db.log("后台刷新上游失败：{}".format(repr(e)[:160]), "warn")
+
+
+def warm_source_async(source):
+    """在后台线程预热上游源缓存，保存源后立即触发。"""
+    if not source or not source.get("url"):
+        return
+    try:
+        full_url = _append_udid(source["url"], source.get("udid", ""))
     except Exception:
-        pass
+        return
+    threading.Thread(target=_bg_refresh, args=(full_url, 45), daemon=True).start()
 
 
-def fetch_raw_source(url, udid="", cache_key=None, use_cache=True):
-    data, _, _ = fetch_raw_source_with_meta(url, udid=udid, cache_key=cache_key, use_cache=use_cache)
-    return data
+def get_cached_apps_nonblocking(source):
+    """
+    非阻塞读取上游源缓存（内存 -> 磁盘）。
+    返回 (apps_or_None, cache_state, age_sec)。
+    若未命中或已过新鲜期，会自动拉起后台刷新线程但不阻塞 HTTP 请求。
+    """
+    full_url = _append_udid(source["url"], source.get("udid", ""))
+    now_epoch = time.time()
+    hit = None
+    state = "MISS"
+    with _cache_lock:
+        hit = _cache.get(full_url)
+        if hit:
+            state = "MEM"
+    if not hit:
+        disk = _load_disk_cache(full_url)
+        if disk:
+            hit = disk
+            state = "DISK"
+            with _cache_lock:
+                _cache[full_url] = disk
+            register_short_urls([
+                (a.get("downloadURL") or "").strip()
+                for a in (disk["data"].get("apps") or [])
+                if isinstance(a, dict)
+            ])
 
+    if not hit:
+        warm_source_async(source)
+        return None, "WARMING", 0
 
-def fetch_source_apps(source, use_cache=True, include_meta=False):
-    raw, state, age = fetch_raw_source_with_meta(
-        source["url"],
-        source.get("udid", ""),
-        cache_key=source.get("id"),
-        use_cache=use_cache,
-    )
+    age = max(0, int(now_epoch - float(hit.get("ts") or 0)))
+    if age >= config.UPSTREAM_CACHE_TTL:
+        warm_source_async(source)
+        state_label = state + "-STALE"
+    else:
+        state_label = state + "-HIT"
+
     strip_kw = db.get_setting("strip_desc_keywords")
     skip_type_zero = db.get_setting("skip_type_zero") == "1"
+    apps = _filter_and_normalize_list(hit["data"], source, strip_kw, skip_type_zero)
+    return apps, state_label, age
+
+
+def _filter_and_normalize_list(raw, source, strip_kw, skip_type_zero):
     apps = []
     for item in raw.get("apps") or []:
         norm = normalize_upstream_app(
@@ -249,6 +344,53 @@ def fetch_source_apps(source, use_cache=True, include_meta=False):
         if norm["downloadURL"].startswith("nsk-sign://"):
             continue
         apps.append(norm)
+    return apps
+
+
+def fetch_raw_source_with_meta(url, udid="", cache_key=None, use_cache=True, timeout=35):
+    """带内存+磁盘 SWR 缓存与 Singleflight 的上游拉取，返回 (data, cache_state, age_sec)。"""
+    full_url = _append_udid(url, udid)
+    now_epoch = time.time()
+
+    if not use_cache:
+        return _refresh_singleflight(full_url, timeout=timeout), "REFRESH", 0
+
+    hit = None
+    with _cache_lock:
+        hit = _cache.get(full_url)
+    if not hit:
+        disk = _load_disk_cache(full_url)
+        if disk:
+            hit = disk
+            with _cache_lock:
+                _cache[full_url] = disk
+
+    if hit:
+        age = max(0, int(now_epoch - float(hit.get("ts") or 0)))
+        if age < config.UPSTREAM_CACHE_TTL:
+            return hit["data"], "MEM-HIT", age
+        if age < config.UPSTREAM_STALE_TTL:
+            threading.Thread(target=_bg_refresh, args=(full_url, 45), daemon=True).start()
+            return hit["data"], "MEM-STALE", age
+
+    return _refresh_singleflight(full_url, timeout=timeout), "MISS", 0
+
+
+def fetch_raw_source(url, udid="", cache_key=None, use_cache=True, timeout=35):
+    data, _, _ = fetch_raw_source_with_meta(url, udid=udid, cache_key=cache_key, use_cache=use_cache, timeout=timeout)
+    return data
+
+
+def fetch_source_apps(source, use_cache=True, include_meta=False, timeout=45):
+    raw, state, age = fetch_raw_source_with_meta(
+        source["url"],
+        source.get("udid", ""),
+        use_cache=use_cache,
+        timeout=timeout,
+    )
+    strip_kw = db.get_setting("strip_desc_keywords")
+    skip_type_zero = db.get_setting("skip_type_zero") == "1"
+    apps = _filter_and_normalize_list(raw, source, strip_kw, skip_type_zero)
     if include_meta:
         return raw, apps, state, age
     return raw, apps
@@ -308,7 +450,7 @@ def build_extract_bundle(source_id=None, use_cache=True):
     for src in sources:
         src_excl = global_excl + [x.strip() for x in (src.get("exclude_apps") or "").splitlines() if x.strip()]
         try:
-            _, apps, st, age = fetch_source_apps(src, use_cache=use_cache, include_meta=True)
+            _, apps, st, age = fetch_source_apps(src, use_cache=use_cache, include_meta=True, timeout=35)
             cache_state = st
             max_age = max(max_age, age)
         except Exception:

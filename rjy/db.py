@@ -188,6 +188,15 @@ def init_db():
             expires_at INTEGER
         )
         """)
+        c.execute("""
+        CREATE TABLE IF NOT EXISTS app_id_map(
+            app_name TEXT NOT NULL,
+            version TEXT NOT NULL,
+            bundle_id TEXT NOT NULL,
+            updated_at TEXT DEFAULT '',
+            PRIMARY KEY(app_name, version)
+        )
+        """)
 
         # 兼容老表补齐字段
         for col, cdef in (
@@ -394,3 +403,23 @@ def update_entry_meta(entry_id, custom_name, custom_icon, custom_desc, hidden):
             "UPDATE entries SET custom_name=?, custom_icon=?, custom_desc=?, hidden=? WHERE id=?",
             (custom_name.strip(), custom_icon.strip(), custom_desc.strip(), 1 if hidden else 0, int(entry_id)),
         )
+
+
+def remember_bundle_id(app_name, version, bundle_id):
+    name = (app_name or "").strip()
+    ver = str(version or "").strip()
+    bid = (bundle_id or "").strip()
+    if not name or not bid:
+        return
+    with conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO app_id_map(app_name, version, bundle_id, updated_at) VALUES(?, ?, ?, ?)",
+            (name, ver, bid, config.now_ts()),
+        )
+
+
+def load_bundle_id_map():
+    with conn() as c:
+        rows = c.execute("SELECT app_name, version, bundle_id FROM app_id_map").fetchall()
+    return {(r["app_name"], r["version"]): r["bundle_id"] for r in rows}
+

@@ -1255,7 +1255,12 @@ def page_settings(s, resolved_base):
             <div class="pw-wrap"><input id="openlist_token" name="openlist_token" type="password" value="{openlist_token}" autocomplete="new-password"><button type="button" class="pw-toggle" onclick="togglePw('openlist_token',this)">显示</button></div>
             <span class="hint">获取：OpenList 后台 → 设置 → 其他 → 令牌；或执行 <code>openlist admin token --data 数据目录</code></span>
           </div>
-          <div class="field"><label for="openlist_path">默认上传目录</label><input id="openlist_path" name="openlist_path" value="{openlist_path}" placeholder="/ipa-pipeline"></div>
+          <div class="field">
+            <label for="openlist_path">默认上传目录（含网盘挂载前缀）</label>
+            <div class="pw-wrap"><input id="openlist_path" name="openlist_path" value="{openlist_path}" placeholder="/189/ipa-pipeline"><button type="button" class="pw-toggle" onclick="loadOlDirs('/')">读取挂载目录</button></div>
+            <div id="ol-dirs" class="chips" style="margin-top:6px"></div>
+            <span class="hint">若天翼云盘挂载在 <code>/189</code>，此处必须填 <code>/189/ipa-pipeline</code>，不能只填 <code>/ipa-pipeline</code></span>
+          </div>
           <div class="field">
             <label for="openlist_path_template">路径模板</label>
             <select id="openlist_path_template" name="openlist_path_template">
@@ -1284,6 +1289,24 @@ def page_settings(s, resolved_base):
               <span id="ol-res" class="test-result">测试使用当前输入框内容，不会覆盖已保存配置</span>
             </div>
           </div>
+          <div class="field full">
+            <details style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:10px 14px;font-size:13px;line-height:1.65;color:var(--text-2)">
+              <summary style="cursor:pointer;font-weight:600;color:var(--text-1)">OpenList 配置教程（189 / 115 / 夸克 / 阿里 / OneDrive / R2 通用）</summary>
+              <ol style="margin:10px 0 6px;padding-left:20px">
+                <li><b>挂载网盘时必须关闭代理、开启 302</b>：进入 OpenList 后台 → 存储 → 添加/编辑网盘 → 关闭「Web 代理」，「WebDAV 策略」选择 <b>302 重定向</b>。这样客户端下载流量直连网盘 CDN，不经过你的服务器。</li>
+                <li><b>记录挂载路径前缀</b>：如天翼云盘挂载在 <code>/189</code>、夸克在 <code>/quark</code>、R2 在 <code>/r2</code>，则上方「默认上传目录」必须填 <code>/189/ipa-pipeline</code>。可直接点「读取挂载目录」一键选择。</li>
+                <li><b>获取管理 Token</b>：OpenList 后台 → 设置 → 其他 → 令牌（或服务器执行 <code>openlist admin token --data 数据目录</code>）。本程序使用此 Token 执行流式上传、校验与获取直链。</li>
+                <li><b>Guest 权限与签名差异</b>：
+                  <ul style="margin:4px 0;padding-left:18px">
+                    <li>使用推荐的 <b>动态 /dl/ 302 代理</b>：无需启用 OpenList <code>guest</code> 账号，也不用担心全局「签名」导致链接失效；每次客户端请求时后台实时向 OpenList 换取最新 <code>raw_url</code> / 带签名的 <code>/d/</code> 地址并直接 302 跳转。</li>
+                    <li>使用 <b>OpenList /d/ 302</b>：需确保未开启强制登录，或开启 <code>guest</code> 账号（仅勾选查看/下载，禁止上传删除），且尽量填好「对外下载域名」。</li>
+                  </ul>
+                </li>
+                <li><b>网盘特殊说明</b>：天翼云盘（189）上传后 OpenList 偶尔返回 HTTP 500（时间解析 Bug），本程序会自动通过 <code>/api/fs/list</code> + <code>/api/fs/get</code> 双重校验确认成功；文件名会自动转为纯 ASCII，避免各网盘编码差异。</li>
+              </ol>
+              <div class="hint" style="margin-top:4px">配置完后建议直接点上方「全链路自检」，看到上传 → 校验 → 302 探测 → 清理全部通过即可放心开启自动同步。</div>
+            </details>
+          </div>
         </div>
       </div>
 
@@ -1311,6 +1334,10 @@ def page_settings(s, resolved_base):
             <label class="check-item"><input type="checkbox" name="deep_remove_codesign" value="1" {chk_cs}><div><b>修改后清理失效 _CodeSignature</b><span>仅当确实删除文件或修改 Mach-O 时清理；原样搬运绝不动签名</span></div></label>
           </div>
           <div class="field full">
+            <label for="force_passthrough_apps">强制原样搬运名单（一行一个应用名或 Bundle ID）</label>
+            <textarea id="force_passthrough_apps" name="force_passthrough_apps" rows="2" placeholder="即使全局/上游源选了深度移除，命中的这些应用也会保留原包不移除插件">{force_passthrough_apps}</textarea>
+          </div>
+          <div class="field full">
             <label for="exclude_apps">全局排除应用名单（一行一个名称或 Bundle ID）</label>
             <textarea id="exclude_apps" name="exclude_apps" rows="3" placeholder="所有上游源自动同步均会跳过这些应用">{exclude_apps}</textarea>
           </div>
@@ -1318,8 +1345,10 @@ def page_settings(s, resolved_base):
       </div>
 
       <div class="card">
-        <div class="card-head"><div><h2 class="card-title">自动化调度与通知</h2><p class="card-desc">后台定时扫描启用中的上游源，增量同步未收录的新版本并自动重试失败任务</p></div></div>
+        <div class="card-head"><div><h2 class="card-title">下载策略、自动化调度与通知</h2><p class="card-desc">支持多线程 Range 分片与断点续传、磁盘空间保护，定时增量同步并自动重试失败任务</p></div></div>
         <div class="form-grid">
+          <div class="field"><label for="download_threads">并发下载线程数（1=单线程断点续传）</label><input id="download_threads" name="download_threads" type="number" min="1" max="8" value="{download_threads}"></div>
+          <div class="field"><label for="max_ipa_size_mb">单包体积上限 MB（0=不限制）</label><input id="max_ipa_size_mb" name="max_ipa_size_mb" type="number" min="0" max="10240" value="{max_ipa_size_mb}"></div>
           <div class="field"><label for="schedule_enabled">自动同步开关</label><select id="schedule_enabled" name="schedule_enabled"><option value="0" {sched_off}>关闭</option><option value="1" {sched_on}>开启</option></select></div>
           <div class="field"><label for="schedule_mode">触发模式</label><select id="schedule_mode" name="schedule_mode" onchange="toggleSched()"><option value="daily" {sm_daily}>每日定时执行</option><option value="interval" {sm_interval}>按固定小时间隔执行</option></select></div>
           <div class="field {daily_cls}" id="sched-daily-box"><label for="schedule_time">每日执行时间（24 小时制 HH:MM）</label><input id="schedule_time" name="schedule_time" value="{schedule_time}" placeholder="03:00"></div>
@@ -1398,6 +1427,39 @@ def page_settings(s, resolved_base):
         document.getElementById('dirty-hint').textContent = '有未保存的更改';
       }}
     }}
+    function pickOlDir(dir){{
+      const inp = document.getElementById('openlist_path');
+      inp.value = dir === '/' ? '/ipa-pipeline' : (dir.replace(/\\/$/, '') + '/ipa-pipeline');
+      const h = document.getElementById('dirty-hint');
+      if (h) h.textContent = '有未保存的更改';
+    }}
+    async function loadOlDirs(baseDir){{
+      const box = document.getElementById('ol-dirs');
+      const olUrl = document.getElementById('openlist_url').value.trim();
+      const olTok = document.getElementById('openlist_token').value.trim();
+      if (!olUrl || !olTok) {{
+        box.innerHTML = '<span class="hint" style="color:var(--fail)">请先填写 OpenList 地址和 Token</span>';
+        return;
+      }}
+      box.innerHTML = '<span class="hint">正在读取挂载目录…</span>';
+      try {{
+        const body = new URLSearchParams({{openlist_url: olUrl, openlist_token: olTok, dir: baseDir || '/'}});
+        const r = await fetch('/api/openlist-dirs', {{method:'POST', body}});
+        const d = await r.json();
+        if (!d.ok) {{
+          box.innerHTML = '<span class="hint" style="color:var(--fail)">'+escHtml(d.msg || '读取失败')+'</span>';
+          return;
+        }}
+        if (!d.dirs || !d.dirs.length) {{
+          box.innerHTML = '<span class="hint">当前目录（'+escHtml(d.path)+'）下暂无子目录，可手动填写路径</span>';
+          return;
+        }}
+        box.innerHTML = '<span class="hint" style="width:100%">点击选择挂载盘（会自动追加 <code>/ipa-pipeline</code>）：</span>'
+          + d.dirs.map(p => '<button type="button" class="chip" data-dir="'+escHtml(p)+'" onclick="pickOlDir(this.dataset.dir)">'+escHtml(p)+'</button>').join('');
+      }} catch(e) {{
+        box.innerHTML = '<span class="hint" style="color:var(--fail)">请求失败：'+escHtml(e)+'</span>';
+      }}
+    }}
     async function testOl(full){{
       const el = document.getElementById('ol-res');
       el.className = 'test-result'; el.textContent = full ? '正在执行全链路自检…' : '正在测试连接…';
@@ -1440,7 +1502,10 @@ def page_settings(s, resolved_base):
         chk_empty=chk("deep_remove_empty_dirs"),
         chk_rpath=chk("deep_remove_rpath"),
         chk_cs=chk("deep_remove_codesign"),
+        force_passthrough_apps=esc(s.get("force_passthrough_apps")),
         exclude_apps=esc(s.get("exclude_apps")),
+        download_threads=esc(s.get("download_threads") or "4"),
+        max_ipa_size_mb=esc(s.get("max_ipa_size_mb") or "0"),
         sched_off="selected" if s.get("schedule_enabled") != "1" else "",
         sched_on="selected" if s.get("schedule_enabled") == "1" else "",
         sm_daily="selected" if not is_interval else "",

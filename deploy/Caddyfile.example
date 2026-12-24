@@ -1,0 +1,14 @@
+# 替换为你的实际域名，Caddy 会自动申请并续期 HTTPS 证书
+ipa.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8899 {
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-For {remote_host}
+    }
+}
+
+# 如需同时反代 OpenList 对外下载域名，取消以下注释并修改域名：
+# pan.example.com {
+#     encode zstd gzip
+#     reverse_proxy 127.0.0.1:5244
+# }

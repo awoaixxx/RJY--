@@ -67,15 +67,18 @@ DEFAULT_SETTINGS = {
     "strip_desc_keywords": "",       # 一行一个推广域名/联系方式，从简介中自动移除
     # 插件深度移除设置
     "default_process_mode": "deep",  # deep | passthrough
+    "force_passthrough_apps": "",    # 一行一个应用名或 Bundle ID，自动同步时强制原样搬运
     "plugins": "libsubstrate.dylib\nxiaoxin.dylib",
     "deep_remove_plist": "1",        # 删除与被移除 dylib/framework 同名的 .plist
     "deep_remove_empty_dirs": "1",   # 清理移除后变空的注入目录（Dylibs/Tweaks 等）
     "deep_remove_codesign": "1",     # 实际发生修改时清理已失效的 _CodeSignature
     "deep_remove_rpath": "1",        # 清理指向被移除注入目录的失效 LC_RPATH
     "deep_strip_dangling": "1",      # 移除指向本次已删除文件的悬空 LC_LOAD_DYLIB
-    # 同步与自动化调度
+    # 同步、下载与自动化调度
     "scope": "new_versions",         # new_versions | latest_day | manual
     "limit": "20",
+    "download_threads": "4",         # 分片并发下载线程数（1=单线程断点续传）
+    "max_ipa_size_mb": "0",          # 单包体积上限 MB（0=不限制）
     "schedule_enabled": "0",
     "schedule_mode": "daily",        # daily | interval
     "schedule_time": "03:00",

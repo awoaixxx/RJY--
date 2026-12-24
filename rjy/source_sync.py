@@ -324,11 +324,28 @@ def get_cached_apps_nonblocking(source):
 
     strip_kw = db.get_setting("strip_desc_keywords")
     skip_type_zero = db.get_setting("skip_type_zero") == "1"
-    apps = _filter_and_normalize_list(hit["data"], source, strip_kw, skip_type_zero)
+    apps = _filter_and_normalize_list(hit["data"], source, strip_kw, skip_type_zero, cache_key_hint=(full_url, hit.get("ts")))
     return apps, state_label, age
 
 
-def _filter_and_normalize_list(raw, source, strip_kw, skip_type_zero):
+_norm_cache = {}
+
+
+def invalidate_norm_cache():
+    with _cache_lock:
+        _norm_cache.clear()
+
+
+def _filter_and_normalize_list(raw, source, strip_kw, skip_type_zero, cache_key_hint=None):
+    cache_sig = None
+    if cache_key_hint is not None:
+        cache_sig = (cache_key_hint, source.get("id") or 0, source.get("name") or "", strip_kw, bool(skip_type_zero))
+        with _cache_lock:
+            cached = _norm_cache.get(cache_sig)
+            if cached is not None:
+                return cached
+
+    id_map = db.load_bundle_id_map()
     apps = []
     for item in raw.get("apps") or []:
         norm = normalize_upstream_app(
@@ -343,7 +360,17 @@ def _filter_and_normalize_list(raw, source, strip_kw, skip_type_zero):
             continue
         if norm["downloadURL"].startswith("nsk-sign://"):
             continue
+        if not norm["bundleIdentifier"]:
+            mapped = id_map.get((norm["name"], norm["version"]))
+            if mapped:
+                norm["bundleIdentifier"] = mapped
         apps.append(norm)
+
+    if cache_sig is not None:
+        with _cache_lock:
+            if len(_norm_cache) > 16:
+                _norm_cache.clear()
+            _norm_cache[cache_sig] = apps
     return apps
 
 

@@ -564,9 +564,161 @@ def test_cf_source_extract_fusion():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_turnkey_optimizations():
+    tmp = tempfile.mkdtemp(prefix="rjy_turnkey_")
+    try:
+        config.DATA_DIR = tmp
+        config.DB_PATH = os.path.join(tmp, "app.db")
+        config.FILES_DIR = os.path.join(tmp, "files")
+        config.WORK_DIR = os.path.join(tmp, "work")
+        config.ensure_dirs()
+        db.init_db()
+        source_sync._cache.clear()
+        source_sync.invalidate_norm_cache()
+
+        # 1. app_id_map + norm cache invalidation
+        db.remember_bundle_id("无ID应用", "2.0", "com.test.noid")
+        assert db.load_bundle_id_map()[("无ID应用", "2.0")] == "com.test.noid"
+        raw_src = {"apps": [{"name": "无ID应用", "version": "2.0", "downloadURL": "https://cdn.example.com/a.ipa"}]}
+        res1 = source_sync._filter_and_normalize_list(raw_src, {"id": 1, "name": "s1"}, "", True, cache_key_hint=("u1", 100))
+        res2 = source_sync._filter_and_normalize_list(raw_src, {"id": 1, "name": "s1"}, "", True, cache_key_hint=("u1", 100))
+        assert res1 is res2 and res1[0]["bundleIdentifier"] == "com.test.noid"
+        db.remember_bundle_id("无ID应用", "2.0", "com.test.noid.v2")
+        source_sync.invalidate_norm_cache()
+        res3 = source_sync._filter_and_normalize_list(raw_src, {"id": 1, "name": "s1"}, "", True, cache_key_hint=("u1", 100))
+        assert res3 is not res1 and res3[0]["bundleIdentifier"] == "com.test.noid.v2"
+
+        # 2. force_passthrough_apps
+        assert pipeline._should_force_passthrough({"name": "银行App", "bundleIdentifier": "com.bank.app"}, {"force_passthrough_apps": "com.bank.app"}) is True
+        assert pipeline._should_force_passthrough({"name": "普通App", "bundleIdentifier": "com.demo.app"}, {"force_passthrough_apps": "com.bank.app"}) is False
+
+        # 3. Login rate limiter (unit + HTTP 429)
+        test_ip = "203.0.113.9"
+        security.clear_login_failures(test_ip)
+        for _ in range(4):
+            security.record_login_failure(test_ip)
+            assert security.check_login_allowed(test_ip)[0] is True
+        security.record_login_failure(test_ip)
+        ok_lock, wait_sec = security.check_login_allowed(test_ip)
+        assert ok_lock is False and wait_sec > 0
+        security.clear_login_failures(test_ip)
+        assert security.check_login_allowed(test_ip)[0] is True
+
+        # 4. Ranged parallel download + max_ipa_size_mb guard
+        payload = (b"0123456789ABCDEF" * (384 * 1024))  # 6 MB
+        range_hits = []
+
+        class MockRangeAndOL(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_HEAD(self):
+                if self.path == "/big.ipa":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    return
+                self.send_response(404); self.end_headers()
+            def do_GET(self):
+                if self.path == "/big.ipa":
+                    rng = self.headers.get("Range")
+                    if rng and rng.startswith("bytes="):
+                        range_hits.append(rng)
+                        spec = rng[6:].split("-", 1)
+                        s = int(spec[0])
+                        e = int(spec[1]) if spec[1] else len(payload) - 1
+                        chunk = payload[s:e + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes {s}-{e}/{len(payload)}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404); self.end_headers()
+            def do_POST(self):
+                if self.path == "/api/fs/list":
+                    ln = int(self.headers.get("Content-Length") or "0")
+                    self.rfile.read(ln)
+                    b = json.dumps({"code": 200, "data": {"content": [
+                        {"name": "quark", "is_dir": True},
+                        {"name": "189", "is_dir": True},
+                        {"name": "readme.txt", "is_dir": False},
+                    ]}}).encode("utf-8")
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                    return
+                self.send_response(404); self.end_headers()
+
+        ms = ThreadingHTTPServer(("127.0.0.1", 0), MockRangeAndOL)
+        mp = ms.server_address[1]
+        threading.Thread(target=ms.serve_forever, daemon=True).start()
+
+        out_ipa = os.path.join(tmp, "out.ipa")
+        pipeline._download_ipa(f"http://127.0.0.1:{mp}/big.ipa", out_ipa, threads=4, max_size_mb=0)
+        assert len(range_hits) == 4, range_hits
+        assert open(out_ipa, "rb").read() == payload
+
+        # Exceeding max_ipa_size_mb rejected
+        try:
+            pipeline._download_ipa(f"http://127.0.0.1:{mp}/big.ipa", out_ipa + ".x", threads=4, max_size_mb=2)
+            raise AssertionError("should reject oversized IPA")
+        except ValueError:
+            pass
+
+        # 5. HTTP /login 429 + /api/openlist-dirs + /settings page fields
+        rs = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        rp = rs.server_address[1]
+        threading.Thread(target=rs.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{rp}"
+
+        class NoRedir(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl): return None
+        op = urllib.request.build_opener(NoRedir)
+
+        def post(path, data, headers=None):
+            req = urllib.request.Request(base + path, data=urllib.parse.urlencode(data).encode("utf-8"), method="POST", headers=headers or {})
+            try:
+                r = op.open(req)
+                return r.status, r.headers, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers, e.read()
+
+        # Trigger 429 after 5 wrong passwords on a distinct forwarded IP
+        xff = {"X-Forwarded-For": "198.51.100.77"}
+        for _ in range(5):
+            st, _, _ = post("/login", {"password": "wrong"}, headers=xff)
+            assert st == 302
+        st, _, body429 = post("/login", {"password": "wrong"}, headers=xff)
+        assert st == 429 and "尝试次数过多" in body429.decode("utf-8")
+
+        # Valid login on fresh IP & test /api/openlist-dirs
+        st, hdr, _ = post("/login", {"password": "admin123"}, headers={"X-Forwarded-For": "198.51.100.88"})
+        assert st == 302
+        cookie = hdr.get("Set-Cookie", "").split(";", 1)[0]
+        st, _, jb = post("/api/openlist-dirs", {"openlist_url": f"http://127.0.0.1:{mp}", "openlist_token": "tok", "dir": "/"}, headers={"Cookie": cookie})
+        assert st == 200
+        d = json.loads(jb.decode("utf-8"))
+        assert d["ok"] is True and d["dirs"] == ["/189", "/quark"], d
+
+        # Render /settings HTML and verify new fields & tutorial
+        html = op.open(urllib.request.Request(base + "/settings", headers={"Cookie": cookie})).read().decode("utf-8")
+        for needle in ("读取挂载目录", "OpenList 配置教程", "force_passthrough_apps", "download_threads", "max_ipa_size_mb", "loadOlDirs"):
+            assert needle in html, needle
+
+        ms.shutdown()
+        rs.shutdown()
+        print("[PASS] Turnkey optimizations (app_id_map, norm cache, login 429, ranged download, size guard, force passthrough, openlist-dirs)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_deep_cleaner_and_scanner()
     test_v1_migration()
     test_e2e_openlist_302_and_ui()
     test_cf_source_extract_fusion()
+    test_turnkey_optimizations()
     print("ALL V2 TESTS PASSED")

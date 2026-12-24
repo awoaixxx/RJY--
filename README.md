@@ -2,76 +2,119 @@
 
 全自动 IPA 软件源同步与分发工具（**零第三方依赖，Python 3.8+**）：
 
-> 多上游软件源抓取 → 下载到本地 → **深度移除插件（或原样搬运）** → 流式上传 **OpenList 多网盘**（302 直链 / 动态 `/dl/` 代理）→ 自动同步应用名称、图标、简介、版本到你自己的 `appstore.json`
+> 多上游软件源抓取 → 下载到本地（多线程 Range 分片 / 断点续传）→ **深度移除插件（或原样搬运）** → 流式上传 **OpenList 多网盘**（302 直链 / 动态 `/dl/` 代理）→ 自动同步应用名称、图标、简介、版本到你自己的 `/appstore` / `/appstore.json`
+
+---
+
+## 一键部署（开箱即用）
+
+### 方式 A：Docker Compose（推荐，可选顺带启动 OpenList）
+
+```bash
+git clone https://github.com/awoaixxx/RJY--.git
+cd RJY--
+cp .env.example .env   # 按需修改 PORT / ADMIN_PASSWORD / TZ
+docker compose up -d --build
+```
+
+如果还没部署 OpenList，一条命令同时起 RJY + OpenList：
+
+```bash
+docker compose --profile openlist up -d --build
+```
+
+此时在 RJY 后台的 OpenList 内网 API 地址填 `http://openlist:5244` 即可。
+
+### 方式 B：Ubuntu / Debian 一键安装（systemd）
+
+```bash
+git clone https://github.com/awoaixxx/RJY--.git /opt/ipa-source-manager
+cd /opt/ipa-source-manager
+PORT=8899 HOST=127.0.0.1 ADMIN_PASSWORD='你的强密码' bash install.sh
+```
+
+- 默认监听 `127.0.0.1:8899`，配合 [Caddyfile.example](deploy/Caddyfile.example) 即可自动 HTTPS 并启用 `zstd`/`gzip` 压缩。
+- 日常更新（自动备份最近 7 份 `data/app.db` → `git pull` → 重启服务）：
+
+```bash
+bash /opt/ipa-source-manager/scripts/update.sh
+```
+
+### 环境变量
+
+参考 [.env.example](.env.example)：
+
+- `HOST`：监听地址（Docker 默认 `0.0.0.0`，systemd 默认 `127.0.0.1`）
+- `PORT`：监听端口（默认 `8899`）
+- `ADMIN_PASSWORD`：首次创建数据库时的管理员密码（默认 `admin123`，登录后请立即修改）
+- `DEFAULT_UPSTREAM_UDID`：可选，默认上游解锁 UDID（不在代码中硬编码任何个人 UDID）
+- `TZ`：时区（默认 `Asia/Shanghai`，影响每日定时同步时间）
+
+---
+
+## OpenList 配置教程（189 / 115 / 夸克 / 阿里 / OneDrive / R2 通用）
+
+1. **挂载网盘：关闭代理 + 开启 302 重定向**
+   - 进入 OpenList 后台 → **存储** → 添加或编辑你的网盘。
+   - **Web 代理**：关闭（`off`）。
+   - **WebDAV 策略**：选择 **302 重定向**。
+   - 这样客户端下载 IPA 时会直接 302 跳转到网盘 CDN，**不消耗你的服务器流量**。
+2. **记下挂载路径前缀**
+   - 比如天翼云盘挂载在 `/189`、115 在 `/115`、夸克在 `/quark`、R2 在 `/r2`。
+   - RJY 后台里的「默认上传目录」**必须包含挂载前缀**（例如 `/189/ipa-pipeline`，不能只填 `/ipa-pipeline`）。
+   - 填好地址和 Token 后，可直接点输入框旁的 **「读取挂载目录」** 一键选择。
+3. **获取 OpenList 管理 Token**
+   - 方式一：OpenList 后台 → **设置 → 其他 → 令牌**。
+   - 方式二：服务器执行 `openlist admin token --data 数据目录`。
+4. **选择直链模式（影响 `guest` 与签名设置）**
+   - **动态 `/dl/<token>` 302 代理（强烈推荐）**：每次下载由后台实时向 OpenList 获取最新 `raw_url` / 带签名 `/d/` 并直接返回 HTTP 302。**无需启用 OpenList `guest` 账号**，也不怕全局签名/直链过期，且支持 UDID 校验。
+   - **OpenList `/d/` 302 直链**：需在 OpenList 关闭强制登录或启用 `guest`（仅勾选查看/下载），并建议填好「对外下载域名」。
+   - **网盘 `raw_url`**：仅适合长期有效的 S3 / R2 等对象存储。
+5. **网盘兼容性说明**
+   - 天翼云盘（189）上传后 OpenList 偶尔返回 HTTP 500（时间解析 Bug），RJY 会自动执行 `/api/fs/list` + `/api/fs/get` 双重校验重试确认上传结果。
+   - 上传文件名会自动转为纯 ASCII，避免各网盘编码问题。
+
+---
+
+## 首次部署 3 步使用清单
+
+1. **修改密码**：登录后台 → **设置 → 后台账号**（密码支持连续失败 5 次锁定 IP 60 秒防爆破）。
+2. **配置并自检 OpenList**：**设置 → OpenList** → 填入地址与 Token → 点 **「读取挂载目录」** 选盘 → 点 **「全链路自检」**（上传 → 校验 → 302 探测 → 自动清理）。
+3. **添加上游源并同步**：**上游源 → 新增上游源** → 直接粘贴链接（或 `名称 | 链接`）→ 点 **「测试解锁与拉取」** → 保存后点击同步，或在设置中开启定时自动同步。
+
+---
 
 ## 项目结构
 
 ```text
 RJY--/
-├── app.py                  # 启动入口（python3 app.py）
+├── app.py                     # 启动入口（python3 app.py）
+├── Dockerfile                 # 轻量零依赖镜像（python:3.12-slim + tzdata）
+├── docker-compose.yml         # 一键编排（含可选 --profile openlist）
+├── install.sh                 # Ubuntu / Debian 一键 systemd 部署脚本
+├── .env.example               # 环境变量模板
+├── deploy/Caddyfile.example   # Caddy 自动 HTTPS + zstd/gzip 反代示例
+├── scripts/update.sh          # 自动备份 SQLite + 拉取更新 + 重启
 ├── rjy/
-│   ├── config.py           # 路径、默认配置、插件预设与通用工具
-│   ├── db.py               # SQLite WAL 数据库与 v1 → v2 平滑迁移
-│   ├── security.py         # 加盐 PBKDF2-SHA256 密码与持久化会话
-│   ├── ipa_cleaner.py      # 深度插件移除引擎与在线插件扫描体检
-│   ├── openlist.py         # OpenList 多网盘流式上传、双重容错校验、302 直链解析与全链路自检
-│   ├── source_sync.py      # 多上游源抓取、AltStore/ESign/Feather 格式标准化、增量对比与源 JSON 生成
-│   ├── pipeline.py         # SQLite 持久化队列、自动重试、旧版本清理、Webhook 与定时调度
-│   ├── ui.py               # 现代化响应式管理后台（仪表盘 / 上游源 / 应用库 / 任务 / 设置）
-│   └── server.py           # HTTP 服务、/appstore.json、动态 /dl/<token> 302 代理、Range 下载与 API
+│   ├── config.py              # 路径、默认配置、插件预设与通用工具
+│   ├── db.py                  # SQLite WAL、v1→v2 迁移与 app_id_map 缓存表
+│   ├── security.py            # 加盐 PBKDF2-SHA256、持久化会话与登录防爆破
+│   ├── ipa_cleaner.py         # 深度插件移除引擎与在线插件扫描体检
+│   ├── openlist.py            # OpenList 多网盘流式上传、双重容错校验与 302 直链
+│   ├── source_sync.py         # 多上游源抓取、gzip/磁盘 SWR 缓存与规范化缓存
+│   ├── pipeline.py            # 多线程 Range/断点续传下载、体积/磁盘保护、队列与调度
+│   ├── ui.py                  # 管理后台 UI（含 OpenList 挂载目录读取与内置教程）
+│   └── server.py              # HTTP 服务、/appstore、/dl/<token> 302、/s/ 与 API
 └── tests/
-    └── test_pipeline.py    # 自动化测试套件
+    └── test_pipeline.py       # 自动化测试套件
 ```
-
-## 快速运行
-
-```bash
-python3 app.py
-```
-
-环境变量（均可选）：
-
-- `HOST`：监听地址（默认 `127.0.0.1`）
-- `PORT`：监听端口（默认 `8899`）
-- `ADMIN_PASSWORD`：首次初始化管理员密码（默认 `admin123`，登录后请及时修改）
 
 ## 核心能力
 
-### 1. 多上游源与增量自动化
-- 支持配置多个上游软件源，每个源可独立设置解锁 UDID、处理模式（深度移除 / 原样搬运）、同步范围（增量新版本 / 最新一天 / 仅手动）、单次上限、OpenList 专属子目录、额外插件规则与排除名单。
-- 自动兼容扁平字段与 `versions[]` 嵌套格式，完整保留名称、简介、图标、版本说明、配色、截图等元信息；已收录同版本自动跳过。
-- 支持**每日定时**或**固定小时间隔**自动同步，支持任务失败自动重试与可选 Webhook 通知。
-- 从 v1 升级时自动平滑迁移原有 `settings`、`entries`、`tasks` 与历史 SHA-256 密码。
-
-### 2. 深度插件移除引擎（可选原样搬运）
-- 支持精确名、通配符（如 `*inject*.dylib`）与路径规则，内置常见注入框架预设一键加入。
-- **深度清理流程**：
-  1. 删除命中的 `*.dylib` / `*.so` / 整个 `.framework` / `.bundle` 目录；
-  2. 可选同步清理同名 `.plist` 过滤配置（保护 `Info.plist`）；
-  3. 可选删除移除后变空的注入目录（如 `Dylibs/`、`Tweaks/`、`DynamicLibraries/`）；
-  4. 全包所有 Mach-O（64-bit / 32-bit / FAT，含主程序、dylib、framework、appex）深度清理 `LC_LOAD_DYLIB` / `LC_LOAD_WEAK_DYLIB` / `LC_REEXPORT_DYLIB` / `LC_LAZY_LOAD_DYLIB` / `LC_LOAD_UPWARD_DYLIB`、悬空引用及失效注入 `LC_RPATH`（绝不误碰 `LC_DYLD_INFO_ONLY`）；
-  5. 仅在实际发生修改时清理失效 `_CodeSignature/`；**原样搬运模式**绝不修改任何文件或签名。
-- 提供**在线插件体检扫描**与任务级**详细清理报告**。
-
-### 3. OpenList 多网盘 302 直链适配
-- 流式 PUT 上传（1MB 分块，低内存占用），自动创建目标子目录，文件名统一转为纯 ASCII 兼容 189 / 115 / 夸克 / 阿里 / OneDrive / R2 等各种网盘。
-- 上传后一律执行 `/api/fs/list` + `/api/fs/get` **双重容错重试校验**（兼容 189 上传成功后 OpenList 返回 HTTP 500 时间解析错误与部分网盘的索引延迟）。
-- 提供 3 种直链策略：
-  - **动态 `/dl/<token>` 302 代理（推荐）**：客户端请求时实时调用 OpenList 获取最新 `raw_url` 或带签名的 `/d/` 地址并直接返回 HTTP 302，**流量不经过本机**，彻底解决多网盘直链过期与签名校验问题，且支持 UDID 防盗链。
-  - **OpenList `/d/` 302 直链**：支持独立设置对外下载域名与内网 API 地址分离。
-  - **网盘 `raw_url`**：适合长期有效的 S3 / R2 等对象存储。
-- 内置**全链路自检**（列目录 → 测试小文件上传 → 校验 → 检查 `raw_url`/`sign` → 探测 `/d/` 302 → 自动删除测试文件）。
-- 新版上传成功后可自动调用 `/api/fs/remove` 清理网盘旧版本。
-
-### 4. 融合 CF `source-extract`（兼容 `app.iosxin.top/appstore` 格式）
-- **请求与容错**：采用 `CFNetwork/1492.0.1 Darwin/23.3.0` UA；容错解析带前导/尾随文本或单对象的 JSON；自动过滤 `type=0` 公告与 `nsk-sign://` 非安装包条目。
-- **自动补齐缺失 Bundle ID**：先从下载 URL 文件名提取（如 `app_5.2.8_com.demo.app.ipa`），下载后再读取 `Payload/*.app/Info.plist`（支持二进制与 XML plist）获取真实 `CFBundleIdentifier`。
-- **SWR + Singleflight 缓存**：5 分钟新鲜命中、5~30 分钟先秒回再后台静默刷新，并发回源自动合并，支持 `?refresh=1` 强制穿透。
-- **新增兼容路由**：
-  - `/appstore` 与 `/appstore.json`：同时输出兼容全能签/轻松签（`sourceicon` / `type` / `lock` / `payURL` / `unlockURL`）与 AltStore/Feather 的软件源 JSON（支持 CORS 与 `?udid=`）。
-  - `/s/<12位hex>`：与 CF Worker 一致的 SHA-256 前 12 位短链 302 跳转。
-  - `/extract`：轻量移动端提取页（支持 `localStorage` 秒开、分类/升降序/关键词检索、分页与一键加入同步队列），默认需登录，可在设置中开启公开；配套 `/extract?api=1` 与 `/extract?format=json`。
-- **环境变量**：支持 `DEFAULT_UPSTREAM_UDID` 提供默认上游解锁 UDID（不在代码中硬编码任何个人 UDID）。
+- **多上游源与增量自动化**：独立配置解锁 UDID、深度移除 / 原样搬运、同步范围、单次上限、专属目录、额外插件规则与排除/强制原样搬运名单；支持每日或固定间隔定时同步与 Webhook 通知。
+- **深度插件移除引擎**：支持精确名、通配符与路径规则；清理 `.dylib`/`.so`/`.framework`/`.bundle`、同名 `.plist`（保护 `Info.plist`）、空注入目录、全包 Mach-O 加载命令与失效 `LC_RPATH`（不误碰 `LC_DYLD_INFO_ONLY`）；按需清理 `_CodeSignature/`；**强制原样搬运**优先级高于深度移除。
+- **高速稳定下载**：支持 `HEAD` 探测、多线程 HTTP Range 分片并发下载（失败自动回退单线程断点续传 `.part`）、单包体积上限与 `shutil.disk_usage` 磁盘剩余空间保护。
+- **融合 CF `source-extract`**：兼容 `app.iosxin.top/appstore` 格式，内置 gzip/deflate、SWR + Singleflight + 磁盘缓存、规范化列表内存缓存、`app_id_map` 持久化 Bundle ID 映射；提供 `/appstore`、`/appstore.json`（CORS）、`/s/<12位hex>` 短链 302、`/extract` 提取页与 `?api=1` / `?format=json` / `?refresh=1`。
 
 ## 运行测试
 

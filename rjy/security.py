@@ -66,3 +66,38 @@ def delete_session(token):
         return
     with db.conn() as c:
         c.execute("DELETE FROM sessions WHERE token=?", (token,))
+
+
+# 简易防爆破：同一 IP 连续失败 5 次锁定 60 秒
+_login_attempts = {}
+_LOGIN_MAX_FAILS = 5
+_LOGIN_LOCK_SEC = 60
+
+
+def check_login_allowed(client_ip):
+    ip = (client_ip or "unknown").strip()
+    rec = _login_attempts.get(ip)
+    if not rec:
+        return True, 0
+    fails, lock_until = rec
+    now = time.time()
+    if lock_until > now:
+        return False, int(lock_until - now) + 1
+    if lock_until and lock_until <= now:
+        _login_attempts.pop(ip, None)
+    return True, 0
+
+
+def record_login_failure(client_ip):
+    ip = (client_ip or "unknown").strip()
+    fails, _ = _login_attempts.get(ip, (0, 0))
+    fails += 1
+    if fails >= _LOGIN_MAX_FAILS:
+        _login_attempts[ip] = (0, time.time() + _LOGIN_LOCK_SEC)
+    else:
+        _login_attempts[ip] = (fails, 0)
+
+
+def clear_login_failures(client_ip):
+    _login_attempts.pop((client_ip or "unknown").strip(), None)
+

@@ -507,9 +507,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/login":
+            client_ip = (self.headers.get("X-Forwarded-For") or self.client_address[0] or "").split(",", 1)[0].strip()
+            allowed, wait_sec = security.check_login_allowed(client_ip)
+            if not allowed:
+                self.send_html(ui.render_login_page("尝试次数过多，请 {} 秒后重试".format(wait_sec)), 429)
+                return
             pw = (form.get("password") or [""])[0]
             ok, needs_upgrade = security.verify_password(pw, db.get_setting("admin_password_hash"))
             if ok:
+                security.clear_login_failures(client_ip)
                 if needs_upgrade:
                     db.set_setting("admin_password_hash", security.hash_password(pw))
                 tok = security.create_session()
@@ -518,6 +524,7 @@ class Handler(BaseHTTPRequestHandler):
                     cookie += "; Secure"
                 self.redirect("/", [("Set-Cookie", cookie)])
             else:
+                security.record_login_failure(client_ip)
                 self.redirect("/login?err=1")
             return
 
@@ -571,6 +578,27 @@ class Handler(BaseHTTPRequestHandler):
                 msg = "测试失败：{}".format(repr(e)[:200])
                 db.log("OpenList 自检：" + msg, "err")
                 self.send_json({"ok": False, "msg": msg})
+            return
+
+        if path == "/api/openlist-dirs":
+            ol_url = (form.get("openlist_url") or [db.get_setting("openlist_url")])[0].strip()
+            token = (form.get("openlist_token") or [db.get_setting("openlist_token")])[0].strip()
+            base_dir = (form.get("dir") or ["/"])[0].strip() or "/"
+            try:
+                norm = config.normalize_openlist_path(base_dir) or "/"
+                res = openlist.fs_list(ol_url, token, norm, refresh=True, timeout=20)
+                if res.get("code") != 200:
+                    self.send_json({"ok": False, "msg": "OpenList 返回：{} {}".format(res.get("code"), res.get("message", ""))})
+                    return
+                content = (res.get("data") or {}).get("content") or []
+                dirs = [
+                    config.join_remote_path(norm, o["name"])
+                    for o in content
+                    if o.get("is_dir") and o.get("name")
+                ]
+                self.send_json({"ok": True, "path": norm, "dirs": sorted(dirs)})
+            except Exception as e:
+                self.send_json({"ok": False, "msg": "读取目录失败：{}".format(repr(e)[:160])})
             return
 
         if path == "/api/scan-plugin":
@@ -765,6 +793,10 @@ class Handler(BaseHTTPRequestHandler):
                     updates["openlist_verify_delay"] = str(config.parse_int(updates["openlist_verify_delay"], 2, 0, 15))
                 if "max_retries" in updates:
                     updates["max_retries"] = str(config.parse_int(updates["max_retries"], 1, 0, 5))
+                if "download_threads" in updates:
+                    updates["download_threads"] = str(config.parse_int(updates["download_threads"], 4, 1, 8))
+                if "max_ipa_size_mb" in updates:
+                    updates["max_ipa_size_mb"] = str(config.parse_int(updates["max_ipa_size_mb"], 0, 0, 10240))
                 if "schedule_interval_hours" in updates:
                     updates["schedule_interval_hours"] = str(config.parse_int(updates["schedule_interval_hours"], 6, 1, 168))
                 if updates.get("schedule_time"):
@@ -786,6 +818,7 @@ class Handler(BaseHTTPRequestHandler):
                     updates["admin_password_hash"] = security.hash_password(new_pw)
 
                 db.set_settings_bulk(updates)
+                source_sync.invalidate_norm_cache()
                 db.log("系统设置已更新", "ok")
                 self.redirect(_flash_url("/settings", "设置已保存", "ok"))
             except Exception as e:
